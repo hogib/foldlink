@@ -1,172 +1,211 @@
 # foldlink
 
-Group repeated and near-identical images in medical imaging datasets into **scenes**,
-so that train/test splits keep every scene on one side and do not leak.
+**Leakage-aware grouping of near-duplicate images in medical imaging datasets.**
 
-> **Status:** early. Data download and loading (WP0) and box features (WP1) work; sections marked *(planned)*
-> describe the intended design and are not implemented yet.
+foldlink detects images that depict the same scene, such as consecutive frames of one
+endoscopy video, and assigns each image a scene identifier. Splitting a dataset by scene
+rather than by image keeps near-duplicates on the same side of every train/test boundary
+and removes a common source of inflated evaluation results.
 
-## Why
+> **Project status:** under active development. Data handling and feature extraction
+> (work packages 0–2) are complete; the pairwise model, clustering and evaluation are in
+> progress. See [Roadmap](#roadmap).
 
-Many medical image datasets are built from video. CVC-ClinicDB, for example, holds 612
-frames taken from 29 colonoscopy sequences: consecutive frames of the same polyp
-differ by a few pixels of camera motion. A random or k-fold split puts near-copies of a
-test image into the training set, and the reported scores measure memorisation as much as
-generalisation.
+## Contents
 
-When the dataset ships sequence or patient IDs, grouping on them fixes this. Often it
-does not, or the IDs are lost when datasets are merged and re-uploaded. foldlink recovers
-the grouping from the data itself and emits a scene ID per image, ready for
-`GroupKFold`-style splitting.
+- [Motivation](#motivation)
+- [Approach](#approach)
+- [Preliminary results](#preliminary-results)
+- [Datasets](#datasets)
+- [Installation and usage](#installation-and-usage)
+- [Evaluation protocol](#evaluation-protocol)
+- [Roadmap](#roadmap)
+- [License](#license)
 
-## Method *(planned)*
+## Motivation
+
+Many public medical imaging datasets are assembled from video. CVC-ClinicDB, for
+instance, contains 612 colonoscopy frames drawn from 29 video sequences; frames from the
+same sequence show the same polyp under small changes in viewpoint and lighting.
+
+When such a dataset is split at random or by standard k-fold cross-validation,
+near-identical copies of test images appear in the training set. Reported performance
+then reflects memorisation as well as generalisation, and comparisons between methods
+become unreliable.
+
+Grouping by sequence or patient identifier prevents this, but the identifiers are often
+not distributed, or are lost when datasets are merged and redistributed. foldlink
+recovers the grouping from the data itself. Its output, one scene identifier per image,
+plugs directly into group-aware splitters such as scikit-learn's `GroupKFold`.
+
+## Approach
 
 ```
-masks ──► per-image box features ─┐
-                                  ├─► pair features ──► LightGBM ──► P(same scene)
-images ─► per-image image features┘                                     │
-                                                                        ▼
-                                  scene IDs ◄── graph clustering ◄── thresholded pair graph
+segmentation masks ──► box features ───┐
+                                       ├──► pair features ──► LightGBM ──► P(same scene)
+images ──────────────► image features ─┘                                       │
+                                                                               ▼
+                          scene identifiers ◄── graph clustering ◄── pairwise similarity graph
 ```
 
-### 1. Per-image features
+**1. Per-image features.**
 
-**Bounding-box features** come from the segmentation masks. Each connected component of
-the mask gives one box. All geometry is expressed relative to the image size, because the
-datasets differ in resolution (ClinicDB 384×288, ColonDB 574×500):
+- *Bounding-box features*, derived from the segmentation masks: relative width, height
+  and area of the primary lesion, aspect ratio, mask fill ratio, centre position and
+  offset from the image centre, and lesion count. All quantities are normalised by image
+  size so that datasets with different resolutions are comparable.
+- *Image features*, which separate scenes whose lesions happen to have similar
+  geometry: 64-bit difference and perceptual hashes, per-channel RGB histograms, and a
+  32×32 grayscale thumbnail.
 
-- relative width, height and area of the box
-- aspect ratio
-- box centre, and its offset from the image centre ("centering")
-- number of boxes in the image
+**2. Pair features.** Scene membership is a relation between images, so the model
+operates on pairs. Each pair is described by differences of box features, bounding-box
+overlap (IoU) in normalised coordinates, hash Hamming distances, histogram distances
+and thumbnail correlation.
 
-**Image features** are cheap content descriptors that separate scenes whose boxes happen
-to look alike (a mid-sized, roughly centred polyp is common):
+**3. Pairwise classifier.** A gradient-boosted classifier (LightGBM) estimates the
+probability that two images belong to the same scene. It is trained on datasets that
+provide ground-truth grouping; in CVC-ClinicDB, two frames form a positive pair when they
+share a sequence identifier.
 
-- perceptual hash (e.g. pHash/dHash)
-- colour histogram
-- downsampled grayscale thumbnail, for correlation between pairs
+The classifier is itself evaluated with group-aware cross-validation: folds are formed by
+sequence, and pairs that would cross a fold boundary are excluded. Without this
+precaution the leakage detector would be subject to the same leakage it is designed to
+detect.
 
-### 2. Pair features
+**4. Scene clustering.** Pairwise probabilities define a weighted graph over images.
+Scenes are obtained by connected components on the thresholded graph (baseline) and by
+average-linkage agglomerative clustering, which is less prone to chaining unrelated
+images through a single false-positive edge. The threshold is selected on out-of-fold
+predictions.
 
-A scene is a relation between images, so the model scores **pairs**. For images *a* and *b*:
+## Preliminary results
 
-- absolute differences of every per-image box feature
-- box IoU and overlap after normalising both images to the unit square
-- Hamming distance between hashes
-- histogram distance (e.g. χ² or Bhattacharyya)
-- thumbnail correlation
+Exploratory analysis on CVC-ClinicDB measured how well each pair distance, taken alone,
+separates same-sequence from different-sequence pairs (186,966 pairs, 3.5 % positive).
+Values are ROC AUC; 0.5 corresponds to chance.
 
-All n² pairs are fine at the size of these datasets (612² ≈ 375k). For larger datasets,
-candidate pairs will be pre-filtered by blocking on coarse features.
+| Feature group | Pair distance | ROC AUC |
+|---|---|---|
+| Image | RGB histogram, L1 distance | 0.90 |
+| Image | Thumbnail, 1 − Pearson correlation | 0.85 |
+| Image | Perceptual hash, Hamming distance | 0.78 |
+| Image | Difference hash, Hamming distance | 0.77 |
+| Box | Aspect ratio difference | 0.72 |
+| Box | 1 − bounding-box IoU | 0.69 |
+| Box | Relative area difference | 0.67 |
+| Box | Fill ratio difference | 0.61 |
+| Box | Centre distance difference | 0.57 |
 
-### 3. Pairwise classifier
+Two observations guide the next steps:
 
-A LightGBM binary classifier predicts P(same scene) for a pair. Training labels come
-from datasets that carry ground truth: in CVC-ClinicDB two frames form a positive pair
-when they share a `sequence_id`.
+- Lesion geometry alone is a weak signal; appearance features carry most of the
+  information. Quantifying this precisely is the purpose of the feature-group ablation
+  (WP6).
+- These are single-feature lower bounds over all frame pairs within a sequence, including
+  frames far apart in time. The combined classifier (WP4) is expected to improve on
+  them substantially.
 
-**The training itself must not leak.** Pairs are split by sequence with `GroupKFold`, so
-no sequence contributes pairs to both the training and validation folds. A random pair
-split would let the model memorise specific sequences and overstate how well it detects
-duplicates.
+These figures come from an exploratory script; they will be regenerated by the pair
+construction module (WP3) and are not yet final.
 
-### 4. Clustering into scenes
+## Datasets
 
-Pair probabilities above a threshold become edges of a graph over images. Scenes are the
-clusters of that graph: connected components as the baseline, and average-linkage
-agglomerative clustering on `1 − P` as the alternative, since connected components chain
-unrelated images through a single false edge. The threshold is tuned on the held-out
-sequences.
-
-The output is a CSV with one row per image: `image_path, scene_id`.
-
-### 5. Ablation
-
-The box-only model is the baseline. The comparison between box-only, image-only and
-combined features is part of the evaluation: it shows how much mask geometry alone
-reveals about duplication.
-
-## Evaluation *(planned)*
-
-1. **Pairwise**: precision, recall and PR-AUC of the same-scene classifier on held-out
-   ClinicDB sequences.
-2. **Clustering**: adjusted Rand index and NMI between predicted scenes and ClinicDB's
-   `sequence_id`.
-3. **Leak size**: train a segmentation model under a random split and under a split
-   grouped by foldlink scenes, and report the gap in Dice/IoU. That gap measures the
-   leak the tool removes, and is the result that matters for users.
-
-## Data
-
-Both datasets are polyp segmentation sets from colonoscopy video, downloaded from Kaggle
-with `kagglehub` (needs Kaggle credentials) and copied under `data/`, which is
-git-ignored.
-
-| Dataset | Kaggle | Images | Size | Sequence IDs | Role |
+| Dataset | Source | Images | Resolution | Sequence IDs | Role |
 |---|---|---|---|---|---|
-| CVC-ClinicDB | [`balraj98/cvcclinicdb`](https://www.kaggle.com/datasets/balraj98/cvcclinicdb) | 612 | 384×288 | yes (29) | training + ground truth |
-| CVC-ColonDB | [`longvil/cvc-colondb`](https://www.kaggle.com/datasets/longvil/cvc-colondb) | 380 | 574×500 | no | inference |
+| CVC-ClinicDB | [Kaggle: `balraj98/cvcclinicdb`](https://www.kaggle.com/datasets/balraj98/cvcclinicdb) | 612 | 384×288 | Yes (29) | Training and ground truth |
+| CVC-ColonDB | [Kaggle: `longvil/cvc-colondb`](https://www.kaggle.com/datasets/longvil/cvc-colondb) | 380 | 574×500 | No | Inference |
 
-Expected layout:
+Both are polyp segmentation datasets derived from colonoscopy video. They are not
+redistributed with this repository; consult the original dataset publications for terms
+of use.
 
-```
-data/
-├── cvc-clinicDB/
-│   ├── metadata.csv          # frame_id, sequence_id, image and mask paths
-│   ├── class_dict.csv
-│   ├── PNG/{Original,Ground Truth}/
-│   └── TIF/
-└── cvc-colonDB/
-    └── CVC-ColonDB/{images,masks}/
-```
+Quality notes observed during preparation:
 
-Download both (skips any that already exist; writes `provenance.json` next to the data):
+- CVC-ClinicDB masks are stored as RGB with anti-aliased edges; 138 of 612 masks contain
+  intermediate values. Masks are binarised at a threshold of 127.
+- Both datasets contain isolated single-pixel mask fragments. Connected components below
+  0.1 % of the image area are discarded. After filtering, 30 ClinicDB frames contain two
+  or three lesions; every ColonDB frame contains exactly one.
+- The ClinicDB `metadata.csv` refers to a `TIFF/` folder that is distributed as `TIF/`;
+  foldlink uses the PNG copies.
 
-```sh
-uv run python -m foldlink.download              # or: ... download cvc-clinicDB
-```
+## Installation and usage
 
-Load them in code with `foldlink.data.load_dataset("cvc-clinicDB")`, which returns one
-record per image: `dataset, image_id, image_path, mask_path, group_id`. Note that the
-ClinicDB `metadata.csv` points TIFF files at `TIFF/`, while the folder is `TIF/`; the
-loader uses the PNG copies only.
-
-## Usage *(planned)*
+foldlink requires Python 3.13 and [uv](https://docs.astral.sh/uv/).
 
 ```sh
+git clone https://github.com/hogib/foldlink.git
+cd foldlink
 uv sync
-uv run foldlink features data/cvc-clinicDB        # per-image box + image features
-uv run foldlink train    data/cvc-clinicDB        # pairwise LightGBM, grouped CV
-uv run foldlink scenes   data/cvc-colonDB -o scenes.csv
 ```
+
+Download the datasets into `data/` (requires [Kaggle API
+credentials](https://www.kaggle.com/docs/api)); datasets already present are skipped:
+
+```sh
+uv run python -m foldlink.download
+```
+
+Extract per-image features into `data/features/`:
+
+```sh
+uv run python -m foldlink.boxes     # box_<dataset>.csv
+uv run python -m foldlink.images    # image_<dataset>.npz
+```
+
+Every generated file is accompanied by a `.provenance.json` record containing the
+command line, parameters, git commit, package versions and SHA-256 hashes of all
+inputs.
+
+Run the test suite:
+
+```sh
+uv run pytest
+```
+
+### Repository layout
+
+```
+src/foldlink/
+├── data.py         dataset loaders (one record per image)
+├── download.py     Kaggle download with integrity check
+├── boxes.py        bounding-box features from masks          (WP1)
+├── images.py       hash, histogram and thumbnail features    (WP2)
+├── tables.py       feature table I/O
+└── provenance.py   provenance records for generated files
+tests/              unit tests and checks against the real datasets
+```
+
+## Evaluation protocol
+
+1. **Pairwise detection:** precision, recall and PR-AUC of the same-scene classifier on
+   held-out ClinicDB sequences.
+2. **Scene recovery:** adjusted Rand index and normalised mutual information between
+   predicted scenes and ClinicDB sequence identifiers.
+3. **Leakage magnitude:** a segmentation model trained and evaluated under a random split
+   and under a scene-grouped split. The difference in Dice and IoU quantifies the
+   optimism that foldlink removes, and is the primary measure of its practical value.
 
 ## Roadmap
 
-Work packages, with dependencies after the arrow. WP1 and WP2 can run in parallel;
-WP6–WP9 can run in any order once WP5 is done.
+| WP | Work package | Depends on | Status |
+|---|---|---|---|
+| 0 | Dataset loading and download | – | Done |
+| 1 | Bounding-box features | 0 | Done |
+| 2 | Image features | 0 | Done |
+| 3 | Pair construction and labels | 1, 2 | In progress |
+| 4 | Pairwise LightGBM with group-aware cross-validation | 3 | Planned |
+| 5 | Scene clustering and threshold selection | 4 | Planned |
+| 6 | Feature-group ablation (box / image / combined) | 5 | Planned |
+| 7 | Inference on CVC-ColonDB and visual audit; cross-dataset duplicates | 5 | Planned |
+| 8 | Leakage magnitude experiment with a segmentation model | 5 | Planned |
+| 9 | Command-line interface | 5 | Planned |
 
-- [x] **WP0 – Data loading.** One loader for both datasets yielding
-  `dataset, image_id, image_path, mask_path, group_id` (`sequence_id` for ClinicDB, none
-  for ColonDB). Download script that fetches both into `data/`.
-- [x] **WP1 – Box features** ← WP0. Connected components per mask; relative width,
-  height, area, aspect ratio, centre, centre offset, box count. Defined behaviour for
-  empty and multi-box masks. Cached with a provenance record.
-- [ ] **WP2 – Image features** ← WP0. Perceptual hash, colour histogram, 32×32 grayscale
-  thumbnail. Cached with a provenance record.
-- [ ] **WP3 – Pairs and labels** ← WP1, WP2. Pair features over all ClinicDB pairs
-  (~187k); positive when both frames share a `sequence_id`. Report class balance
-  (~3 % positives expected).
-- [ ] **WP4 – Pairwise LightGBM** ← WP3. `GroupKFold` by sequence; negative pairs that
-  straddle a train/validation boundary are dropped. Out-of-fold predictions, PR-AUC,
-  per-fold logging.
-- [ ] **WP5 – Clustering** ← WP4. Connected components and average linkage, threshold
-  tuned on out-of-fold predictions; ARI/NMI against `sequence_id`; `scenes.csv`.
-- [ ] **WP6 – Ablation** ← WP5. Box-only vs. image-only vs. combined; comparison table and
-  PR curves.
-- [ ] **WP7 – ColonDB inference and audit** ← WP5. Contact sheets per predicted scene for
-  visual review; check for duplicates across ClinicDB and ColonDB.
-- [ ] **WP8 – Leak-size experiment** ← WP5. Segmentation model (small U-Net with a
-  pretrained encoder) under a random vs. a scene-grouped split; Dice/IoU gap. Open
-  question: whether ColonDB is held out as the final test set.
-- [ ] **WP9 – CLI** ← WP5. `features`, `train`, `scenes` subcommands.
+Open design question: whether CVC-ColonDB is reserved as a final held-out test set,
+which determines the scope of WP7 and WP8.
+
+## License
+
+Released under the [MIT License](LICENSE). The datasets are subject to their own
+licenses and are not covered by this repository's license.
