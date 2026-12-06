@@ -62,36 +62,59 @@ def box_pair_features(
     return feats
 
 
-def hamming_matrix(bits: np.ndarray) -> np.ndarray:
-    b = bits.astype(np.float32)
-    return b @ (1 - b).T + (1 - b) @ b.T
+# The matrix functions compare every row of ``a`` with every row of ``b`` (default:
+# ``a`` itself), so the same code serves pairs within one dataset and across two.
 
 
-def correlation_matrix(x: np.ndarray) -> np.ndarray:
+def hamming_matrix(bits: np.ndarray, other: np.ndarray | None = None) -> np.ndarray:
+    a = bits.astype(np.float32)
+    b = a if other is None else other.astype(np.float32)
+    return a @ (1 - b).T + (1 - a) @ b.T
+
+
+def _unit_rows(x: np.ndarray) -> np.ndarray:
     x = x.reshape(len(x), -1).astype(np.float64)
     x = x - x.mean(axis=1, keepdims=True)
     norm = np.linalg.norm(x, axis=1, keepdims=True)
-    x = np.divide(x, norm, out=np.zeros_like(x), where=norm > 0)  # flat image -> 0
-    return x @ x.T
+    return np.divide(x, norm, out=np.zeros_like(x), where=norm > 0)  # flat image -> 0
 
 
-def bhattacharyya_matrix(hist: np.ndarray, channels: int = 3) -> np.ndarray:
+def correlation_matrix(x: np.ndarray, other: np.ndarray | None = None) -> np.ndarray:
+    a = _unit_rows(x)
+    b = a if other is None else _unit_rows(other)
+    return a @ b.T
+
+
+def bhattacharyya_matrix(
+    hist: np.ndarray, other: np.ndarray | None = None, channels: int = 3
+) -> np.ndarray:
     """Mean Bhattacharyya coefficient over channels (1 = identical histograms)."""
-    root = np.sqrt(hist.reshape(len(hist), channels, -1).astype(np.float64))
-    return np.mean([root[:, c] @ root[:, c].T for c in range(channels)], axis=0)
+    ra = np.sqrt(hist.reshape(len(hist), channels, -1).astype(np.float64))
+    rb = ra if other is None else np.sqrt(
+        other.reshape(len(other), channels, -1).astype(np.float64)
+    )
+    return np.mean([ra[:, c] @ rb[:, c].T for c in range(channels)], axis=0)
+
+
+def image_feature_matrices(
+    a: dict[str, np.ndarray], b: dict[str, np.ndarray] | None = None
+) -> dict[str, np.ndarray]:
+    """Every image pair feature as an n_a x n_b matrix (``b`` defaults to ``a``)."""
+    b = a if b is None else b
+    ha, hb = a["hist"].astype(np.float64), b["hist"].astype(np.float64)
+    return {
+        "dhash_hamming": hamming_matrix(a["dhash"], b["dhash"]),
+        "phash_hamming": hamming_matrix(a["phash"], b["phash"]),
+        "hist_l1": cdist(ha, hb, "cityblock"),
+        "hist_bhattacharyya": bhattacharyya_matrix(ha, hb),
+        "thumb_corr": correlation_matrix(a["thumb"], b["thumb"]),
+    }
 
 
 def image_pair_features(
     arrays: dict[str, np.ndarray], i: np.ndarray, j: np.ndarray
 ) -> dict[str, np.ndarray]:
-    hist = arrays["hist"].astype(np.float64)
-    return {
-        "dhash_hamming": hamming_matrix(arrays["dhash"])[i, j],
-        "phash_hamming": hamming_matrix(arrays["phash"])[i, j],
-        "hist_l1": cdist(hist, hist, "cityblock")[i, j],
-        "hist_bhattacharyya": bhattacharyya_matrix(hist)[i, j],
-        "thumb_corr": correlation_matrix(arrays["thumb"])[i, j],
-    }
+    return {name: m[i, j] for name, m in image_feature_matrices(arrays).items()}
 
 
 def pair_labels(groups: np.ndarray, i: np.ndarray, j: np.ndarray) -> np.ndarray:
