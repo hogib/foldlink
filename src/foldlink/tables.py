@@ -32,11 +32,20 @@ def write(
 
 
 def write_arrays(
-    path: Path, arrays: dict[str, np.ndarray], params: dict, inputs: Sequence[Path] = ()
+    path: Path,
+    arrays: dict[str, np.ndarray],
+    params: dict,
+    inputs: Sequence[Path] = (),
+    rows: Sequence[str] | None = None,
 ) -> None:
-    """Write arrays sharing a first axis (one row per image) to an ``.npz`` file, via a
-    temporary name, with ``<path>.provenance.json``. Raises on zero rows."""
-    lengths = {len(a) for a in arrays.values()}
+    """Write arrays to an ``.npz`` file, via a temporary name, with
+    ``<path>.provenance.json``.
+
+    The arrays named in ``rows`` (default: all) must share their first axis, one entry
+    per row; other arrays are stored as is (e.g. feature names). Raises on zero rows.
+    """
+    row_keys = list(arrays) if rows is None else list(rows)
+    lengths = {len(arrays[k]) for k in row_keys}
     if len(lengths) != 1:
         raise ValueError(f"arrays for {path} differ in length: {lengths}")
     if lengths == {0}:
