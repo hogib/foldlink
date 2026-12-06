@@ -8,8 +8,9 @@ rather than by image keeps near-duplicates on the same side of every train/test 
 and removes a common source of inflated evaluation results.
 
 > **Project status:** under active development. The full pipeline from raw data to scene
-> assignments (work packages 0–5) is complete and evaluated on CVC-ClinicDB; the
-> feature ablation and downstream leakage experiments are next. See [Roadmap](#roadmap).
+> assignments, the feature ablation and its statistical analysis (work packages 0–6)
+> are complete and evaluated on CVC-ClinicDB; inference on a second dataset and the
+> downstream leakage experiment are next. See [Roadmap](#roadmap).
 
 ## Contents
 
@@ -98,7 +99,7 @@ sequence.
 
 | Model | PR-AUC | ROC-AUC |
 |---|---|---|
-| LightGBM, all 19 pair features, nested round selection | **0.794** | **0.923** |
+| LightGBM, all 19 pair features, nested round selection | **0.793** | **0.923** |
 | Best single feature (RGB histogram, Bhattacharyya coefficient) | 0.736 | 0.911 |
 | Chance | 0.174 | 0.500 |
 
@@ -109,6 +110,10 @@ harder to group than others. Nested selection chose 37–49 boosting rounds per 
 Compared with a fixed budget of 300 rounds, it raised pooled PR-AUC from 0.777 and
 lowered out-of-fold log loss in every fold, giving better-calibrated probabilities for
 the clustering stage.
+
+The gain over the best single feature (+0.057 PR-AUC) is not statistically established:
+its 95 % sequence-bootstrap interval is [−0.012, 0.135] (see
+[Statistical analysis](#statistical-analysis-wp6)).
 
 ### Scene recovery (WP5)
 
@@ -141,6 +146,60 @@ For producing leakage-safe splits, average linkage with the recall floor is the
 recommended setting; ARI-optimal clustering is better suited to recovering the sequence
 structure itself.
 
+### Feature-group ablation (WP6)
+
+The full pipeline was rerun with three feature sets: the 14 box features only, the 5
+image features only, and all 19. Scene metrics use average linkage.
+
+| Features | PR-AUC | ROC-AUC | ARI (ARI-selected) | Recall floor: ARI | Recall floor: pair precision | Recall floor: pair recall | Scenes (recall floor) |
+|---|---|---|---|---|---|---|---|
+| Box only | 0.487 | 0.766 | 0.452 | 0.266 | 0.184 | 0.964 | 9 |
+| Image only | 0.763 | 0.923 | 0.732 | **0.578** | **0.435** | 0.958 | 19 |
+| All features | **0.793** | 0.923 | **0.757** | 0.493 | 0.354 | 0.968 | 16 |
+
+![Out-of-fold precision-recall curves of the three classifiers](docs/figures/pr_curves_cvc-clinicDB.png)
+
+- **Lesion geometry carries real but limited signal.** The box-only classifier reaches
+  nearly three times the chance PR-AUC, yet falls far short of appearance features.
+- **Box features help only in the high-precision regime.** The precision-recall curves
+  of the image-only and combined classifiers cross at a recall of about 0.73. Below it,
+  adding box features raises precision; above it, the image-only classifier is equal or
+  better.
+- **Leakage-safe clustering operates above that crossover.** At the recall floor, the
+  image-only pipeline produces purer scenes (pair precision 0.435 against 0.354) with
+  less over-merging, at the same recall.
+
+### Statistical analysis (WP6)
+
+With only 29 sequences, differences between configurations must be judged against
+sampling variability. A sequence-level bootstrap (2,000 replicates) resamples sequences
+with replacement and rescores all configurations on each replicate, so comparisons are
+paired. Trained models and selected thresholds are held fixed, so the intervals reflect
+variation over sequences, not retraining.
+
+| Comparison | Difference [95 % CI] | Replicates favouring the first |
+|---|---|---|
+| PR-AUC, image only − box only | +0.276 [0.119, 0.421] | 100.0 % |
+| PR-AUC, all features − box only | +0.306 [0.178, 0.422] | 100.0 % |
+| PR-AUC, all features − image only | +0.030 [−0.019, 0.085] | 85.5 % |
+| PR-AUC, all features − best single feature | +0.057 [−0.012, 0.135] | 94.8 % |
+| Scene pair precision at the recall floor, image only − all features | +0.081 [−0.029, 0.294] | 89.2 % |
+
+Pair recall at the recall floor is 0.958 [0.912, 0.991] for the image-only pipeline and
+0.968 [0.927, 0.997] for the combined one.
+
+- **Established:** appearance features outperform lesion geometry by a wide margin.
+- **Not established:** any benefit of adding box features to image features, in either
+  direction, and any benefit of the learned classifier over the single best histogram
+  distance. Both differences favour the richer model in most replicates, but their
+  intervals include zero.
+- **The recall floor is robust across sequences:** the lower bound of its interval
+  stays above 0.91.
+
+Resolving the remaining comparisons requires more sequences, for example from
+additional datasets with sequence annotations, rather than further modelling on
+ClinicDB alone.
+
 ### Single-feature analysis (WP3)
 
 Each pair feature was evaluated on its own as a predictor of whether two
@@ -164,12 +223,10 @@ Values are ROC AUC; 0.5 corresponds to chance.
 Two observations guide the next steps:
 
 - Lesion geometry alone is a weak signal; appearance features carry most of the
-  information. Quantifying this precisely is the purpose of the feature-group ablation
-  (WP6).
+  information. The feature-group ablation (WP6) confirms this at the model level.
 - These are single-feature results over all frame pairs within a sequence, including
-  frames far apart in time. Combining all features in the classifier improves PR-AUC by
-  0.06 over the best single feature: a consistent gain, though appearance remains the
-  dominant signal.
+  frames far apart in time. The combined classifier raises PR-AUC by 0.057 over the best
+  single feature, but this gain is not statistically established (WP6).
 
 The figures are produced by `python -m foldlink.pairs` (WP3), which writes the full
 per-feature results to `data/features/pairs_cvc-clinicDB.report.json`.
@@ -235,6 +292,17 @@ method and threshold objective):
 uv run python -m foldlink.cluster --dataset cvc-clinicDB
 ```
 
+Feature-group ablation and its bootstrap analysis (outputs go to `data/reports/`):
+
+```sh
+for f in box image; do
+  uv run python -m foldlink.model --features $f
+  uv run python -m foldlink.cluster --model data/models/pairwise_cvc-clinicDB_$f
+done
+uv run python -m foldlink.ablation     # table.md, pr_curves.png, summary.json
+uv run python -m foldlink.bootstrap    # table.md, summary.json
+```
+
 Every generated file is accompanied by a `.provenance.json` record containing the
 command line, parameters, git commit, package versions and SHA-256 hashes of all
 inputs.
@@ -256,6 +324,8 @@ src/foldlink/
 ├── pairs.py        pair features, labels and feature report  (WP3)
 ├── model.py        pairwise LightGBM, nested grouped CV      (WP4)
 ├── cluster.py      scene clustering and threshold selection  (WP5)
+├── ablation.py     feature-group ablation report             (WP6)
+├── bootstrap.py    sequence-level bootstrap                  (WP6)
 ├── tables.py       feature table I/O
 └── provenance.py   provenance records for generated files
 tests/              unit tests and checks against the real datasets
@@ -283,7 +353,7 @@ tests/              unit tests and checks against the real datasets
 | 3 | Pair construction and labels | 1, 2 | Done |
 | 4 | Pairwise LightGBM with group-aware cross-validation | 3 | Done |
 | 5 | Scene clustering and threshold selection | 4 | Done |
-| 6 | Feature-group ablation (box / image / combined) | 5 | Next |
+| 6 | Feature-group ablation (box / image / combined) and bootstrap | 5 | Done |
 | 7 | Inference on CVC-ColonDB and visual audit; cross-dataset duplicates | 5 | Planned |
 | 8 | Leakage magnitude experiment with a segmentation model | 5 | Planned |
 | 9 | Command-line interface | 5 | Planned |
