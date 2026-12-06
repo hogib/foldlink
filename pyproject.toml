@@ -1,7 +1,7 @@
 [project]
 name = "foldlink"
 version = "0.1.0"
-description = "Add your description here"
+description = "Group duplicate frames in medical image datasets into scenes to prevent train/test leakage"
 readme = "README.md"
 authors = [
     { name = "Oguzb", email = "hoguzbolat@gmail.com" }
