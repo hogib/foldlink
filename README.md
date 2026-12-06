@@ -7,15 +7,15 @@ endoscopy video, and assigns each image a scene identifier. Splitting a dataset 
 rather than by image keeps near-duplicates on the same side of every train/test boundary
 and removes a common source of inflated evaluation results.
 
-> **Project status:** under active development. Data handling, feature extraction and
-> pair construction (work packages 0–3) are complete; the pairwise model, clustering and
-> evaluation are in progress. See [Roadmap](#roadmap).
+> **Project status:** under active development. Data handling, feature extraction, pair
+> construction and the pairwise classifier (work packages 0–4) are complete; scene
+> clustering and the downstream evaluation are in progress. See [Roadmap](#roadmap).
 
 ## Contents
 
 - [Motivation](#motivation)
 - [Approach](#approach)
-- [Preliminary results](#preliminary-results)
+- [Results to date](#results-to-date)
 - [Datasets](#datasets)
 - [Installation and usage](#installation-and-usage)
 - [Evaluation protocol](#evaluation-protocol)
@@ -71,7 +71,9 @@ share a sequence identifier.
 The classifier is itself evaluated with group-aware cross-validation: folds are formed by
 sequence, and pairs that would cross a fold boundary are excluded. Without this
 precaution the leakage detector would be subject to the same leakage it is designed to
-detect.
+detect. For the same reason, the number of boosting rounds is chosen by a nested,
+equally group-aware cross-validation inside each training split; the outer validation
+folds are never used for any modelling decision.
 
 **4. Scene clustering.** Pairwise probabilities define a weighted graph over images.
 Scenes are obtained by connected components on the thresholded graph (baseline) and by
@@ -79,9 +81,30 @@ average-linkage agglomerative clustering, which is less prone to chaining unrela
 images through a single false-positive edge. The threshold is selected on out-of-fold
 predictions.
 
-## Preliminary results
+## Results to date
 
-On CVC-ClinicDB, each pair feature was evaluated on its own as a predictor of whether two
+All results are on CVC-ClinicDB with five-fold cross-validation grouped by video
+sequence.
+
+### Pairwise classifier (WP4)
+
+| Model | PR-AUC | ROC-AUC |
+|---|---|---|
+| LightGBM, all 19 pair features, nested round selection | **0.794** | **0.923** |
+| Best single feature (RGB histogram, Bhattacharyya coefficient) | 0.736 | 0.911 |
+| Chance | 0.174 | 0.500 |
+
+Scores are pooled over the 37,223 out-of-fold pairs whose images both lie in the same
+validation fold (6,477 same-scene pairs; chance PR-AUC equals this 17.4 % prevalence).
+Per-fold PR-AUC ranges from 0.70 to 0.89, indicating that some sequences are markedly
+harder to group than others. Nested selection chose 37–49 boosting rounds per fold.
+Compared with a fixed budget of 300 rounds, it raised pooled PR-AUC from 0.777 and
+lowered out-of-fold log loss in every fold, giving better-calibrated probabilities for
+the clustering stage.
+
+### Single-feature analysis (WP3)
+
+Each pair feature was evaluated on its own as a predictor of whether two
 frames come from the same video sequence (186,966 pairs, 6,477 or 3.5 % positive).
 Values are ROC AUC; 0.5 corresponds to chance.
 
@@ -104,9 +127,10 @@ Two observations guide the next steps:
 - Lesion geometry alone is a weak signal; appearance features carry most of the
   information. Quantifying this precisely is the purpose of the feature-group ablation
   (WP6).
-- These are single-feature lower bounds over all frame pairs within a sequence, including
-  frames far apart in time. The combined classifier (WP4) is expected to improve on
-  them substantially.
+- These are single-feature results over all frame pairs within a sequence, including
+  frames far apart in time. Combining all features in the classifier improves PR-AUC by
+  0.06 over the best single feature: a consistent gain, though appearance remains the
+  dominant signal.
 
 The figures are produced by `python -m foldlink.pairs` (WP3), which writes the full
 per-feature results to `data/features/pairs_cvc-clinicDB.report.json`.
@@ -157,6 +181,13 @@ uv run python -m foldlink.images    # image_<dataset>.npz
 uv run python -m foldlink.pairs     # pairs_<dataset>.npz and pairs_<dataset>.report.json
 ```
 
+Train and cross-validate the pairwise classifier (logs every boosting step; outputs go to
+`data/models/pairwise_<dataset>_<features>/`):
+
+```sh
+uv run python -m foldlink.model --dataset cvc-clinicDB --features all
+```
+
 Every generated file is accompanied by a `.provenance.json` record containing the
 command line, parameters, git commit, package versions and SHA-256 hashes of all
 inputs.
@@ -176,6 +207,7 @@ src/foldlink/
 ├── boxes.py        bounding-box features from masks          (WP1)
 ├── images.py       hash, histogram and thumbnail features    (WP2)
 ├── pairs.py        pair features, labels and feature report  (WP3)
+├── model.py        pairwise LightGBM, nested grouped CV      (WP4)
 ├── tables.py       feature table I/O
 └── provenance.py   provenance records for generated files
 tests/              unit tests and checks against the real datasets
@@ -199,8 +231,8 @@ tests/              unit tests and checks against the real datasets
 | 1 | Bounding-box features | 0 | Done |
 | 2 | Image features | 0 | Done |
 | 3 | Pair construction and labels | 1, 2 | Done |
-| 4 | Pairwise LightGBM with group-aware cross-validation | 3 | Next |
-| 5 | Scene clustering and threshold selection | 4 | Planned |
+| 4 | Pairwise LightGBM with group-aware cross-validation | 3 | Done |
+| 5 | Scene clustering and threshold selection | 4 | In progress |
 | 6 | Feature-group ablation (box / image / combined) | 5 | Planned |
 | 7 | Inference on CVC-ColonDB and visual audit; cross-dataset duplicates | 5 | Planned |
 | 8 | Leakage magnitude experiment with a segmentation model | 5 | Planned |
