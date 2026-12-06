@@ -51,7 +51,7 @@ def test_straddling_pairs_dropped():
 
 def test_cross_validation_keeps_validation_images_unseen():
     pairs = synthetic_pairs()
-    res = cross_validate(pairs, n_folds=5, rounds=20, params={"min_data_in_leaf": 5})
+    res = cross_validate(pairs, n_folds=5, max_rounds=20, inner_folds=3, params={"min_data_in_leaf": 5})
     oof = res["oof"]
     # Validation images of a fold never appear in another fold's validation pairs.
     for k in range(5):
@@ -66,8 +66,39 @@ def test_cross_validation_keeps_validation_images_unseen():
 
 
 def test_feature_group_restricts_columns():
-    res = cross_validate(synthetic_pairs(), features="box", n_folds=5, rounds=5,
+    res = cross_validate(synthetic_pairs(), features="box", n_folds=5, max_rounds=5, inner_folds=3,
                          params={"min_data_in_leaf": 5})  # fmt: skip
     assert res["names"] == ["d_w", "box_iou"]
     assert res["X"].shape[1] == 2
     assert res["metrics"]["pooled"]["pr_auc"] < 0.6  # box columns carry no signal here
+
+
+def test_select_rounds_uses_only_given_sequences(monkeypatch):
+    import foldlink.model as fm
+
+    pairs = synthetic_pairs()
+    groups = np.repeat(np.arange(10), 6)
+    train_seqs = (pairs["group_a"] < 7) & (pairs["group_b"] < 7)
+    seen = []
+    real_train = fm.train
+
+    def spy(X, y, tag, X_val=None, y_val=None, *args, **kwargs):
+        seen.append(len(X) + (0 if X_val is None else len(X_val)))
+        return real_train(X, y, tag, X_val, y_val, *args, **kwargs)
+
+    monkeypatch.setattr(fm, "train", spy)
+    rounds, curve = fm.select_rounds(
+        pairs["X"][train_seqs], pairs["label"][train_seqs],
+        pairs["group_a"][train_seqs], pairs["group_b"][train_seqs],
+        groups, "t", n_folds=3, max_rounds=15, params={"min_data_in_leaf": 5},
+    )  # fmt: skip
+    assert 1 <= rounds <= 15 and len(curve) == 15
+    assert len(seen) == 3 and max(seen) <= train_seqs.sum()
+
+
+def test_noise_selects_few_rounds():
+    pairs = synthetic_pairs()
+    pairs["X"][:, 2] = np.random.default_rng(1).uniform(size=len(pairs["X"]))
+    res = cross_validate(pairs, n_folds=5, max_rounds=60, inner_folds=3,
+                         params={"min_data_in_leaf": 5})  # fmt: skip
+    assert all(f["rounds"] < 30 for f in res["metrics"]["folds"])

@@ -5,8 +5,11 @@ validation pairs are those with *both* images in the fold's sequences and the tr
 pairs those with both images in the other sequences. Pairs that straddle the boundary
 are dropped from both sides, so no validation image is ever seen during training.
 
-The number of boosting rounds is fixed; validation loss is logged for monitoring only
-and never used for model selection.
+The number of boosting rounds is chosen by nested CV: within each outer training split,
+an inner grouped CV over the training sequences only (``INNER_FOLDS`` folds, up to
+``ROUNDS`` steps) picks the round with the lowest mean inner validation log loss. The
+outer validation pairs are logged for monitoring and never used for any choice. The
+final model selects its rounds the same way over all sequences.
 
 Outputs (``data/models/pairwise_<dataset>_<features>/``, written under a temporary name
 and renamed when complete):
@@ -53,8 +56,9 @@ PARAMS = {
     "num_threads": 4,
     "verbose": -1,
 }
-ROUNDS = 300
+ROUNDS = 300  # upper bound; the actual count is selected by inner CV
 FOLDS = 5
+INNER_FOLDS = 4
 
 
 def select_features(names: list[str], group: str) -> list[int]:
@@ -113,21 +117,60 @@ def train(
     y_val: np.ndarray | None = None,
     rounds: int = ROUNDS,
     params: dict | None = None,
+    record: dict | None = None,
 ) -> lgb.Booster:
+    """Train for exactly ``rounds`` steps. ``record`` receives the per-step losses."""
     params = PARAMS | (params or {})
     train_set = lgb.Dataset(X, y, free_raw_data=False)
     valid_sets, valid_names = [train_set], ["train"]
     if X_val is not None:
         valid_sets.append(lgb.Dataset(X_val, y_val, reference=train_set))
         valid_names.append("val")
+    callbacks = [StepLogger(tag, rounds, params["learning_rate"])]
+    if record is not None:
+        callbacks.append(lgb.record_evaluation(record))
     return lgb.train(
         params | {"metric": "binary_logloss"},
         train_set,
         num_boost_round=rounds,
         valid_sets=valid_sets,
         valid_names=valid_names,
-        callbacks=[StepLogger(tag, rounds, params["learning_rate"])],
+        callbacks=callbacks,
     )
+
+
+def select_rounds(
+    X: np.ndarray,
+    y: np.ndarray,
+    group_a: np.ndarray,
+    group_b: np.ndarray,
+    image_groups: np.ndarray,
+    tag: str,
+    n_folds: int = INNER_FOLDS,
+    max_rounds: int = ROUNDS,
+    params: dict | None = None,
+) -> tuple[int, np.ndarray]:
+    """Pick the number of boosting rounds by grouped CV over the sequences present in
+    ``group_a``/``group_b`` only: the round with the lowest mean validation log loss.
+
+    Called on an outer training split, this never sees the outer validation pairs.
+    Returns the chosen round count and the mean validation curve.
+    """
+    sequences = np.union1d(group_a, group_b)
+    folds = sequence_folds(image_groups[np.isin(image_groups, sequences)], n_folds)
+    fold = pair_folds(group_a, group_b, folds)
+    curves = []
+    for k in range(n_folds):
+        val, trn = fold == k, (fold != k) & (fold >= 0)
+        record: dict = {}
+        train(X[trn], y[trn], f"{tag} inner {k}", X[val], y[val], max_rounds, params,
+              record)  # fmt: skip
+        curves.append(record["val"]["binary_logloss"])
+    curve = np.mean(curves, axis=0)
+    best = int(np.argmin(curve)) + 1
+    print(f"[{tag}] selected {best} rounds (inner val log loss {curve[best - 1]:.5f})",
+          flush=True)  # fmt: skip
+    return best, curve
 
 
 def scores(y: np.ndarray, p: np.ndarray) -> dict[str, float]:
@@ -159,12 +202,13 @@ def cross_validate(
     pairs: dict[str, np.ndarray],
     features: str = "all",
     n_folds: int = FOLDS,
-    rounds: int = ROUNDS,
+    max_rounds: int = ROUNDS,
     out: Path | None = None,
     params: dict | None = None,
+    inner_folds: int = INNER_FOLDS,
 ) -> dict:
-    """Group-aware CV. Returns metrics and out-of-fold predictions; saves fold models
-    to ``out`` when given."""
+    """Group-aware CV with nested round selection. Returns metrics, out-of-fold
+    predictions and what ``train_final`` needs; saves fold models to ``out`` if given."""
     labelled = pairs["label"] >= 0
     names_all = pairs["feature_names"].tolist()
     cols = select_features(names_all, features)
@@ -182,12 +226,15 @@ def cross_validate(
     per_fold = []
     for k in range(n_folds):
         val, trn = fold == k, (fold != k) & (fold >= 0)
+        rounds, _ = select_rounds(X[trn], y[trn], ga[trn], gb[trn], image_groups,
+                                  f"fold {k}", inner_folds, max_rounds, params)  # fmt: skip
         model = train(X[trn], y[trn], f"fold {k}", X[val], y[val], rounds, params)
         oof[val] = model.predict(X[val])
         if out is not None:
             model.save_model(str(out / f"fold_{k}.txt"))
         per_fold.append(scores(y[val], oof[val]) | {
             "train_pairs": int(trn.sum()),
+            "rounds": rounds,
             "sequences": sorted(g for g, f in folds.items() if f == k),
         })  # fmt: skip
         print(f"[fold {k}] PR-AUC {per_fold[-1]['pr_auc']:.4f} "
@@ -210,7 +257,24 @@ def cross_validate(
         "fold": fold[done].astype(np.int8),
         "p": oof[done].astype(np.float32),
     }
-    return {"metrics": metrics, "oof": predictions, "names": names, "X": X, "y": y}
+    return {
+        "metrics": metrics, "oof": predictions, "names": names, "X": X, "y": y,
+        "group_a": ga, "group_b": gb, "image_groups": image_groups,
+    }  # fmt: skip
+
+
+def train_final(
+    result: dict,
+    max_rounds: int = ROUNDS,
+    params: dict | None = None,
+    inner_folds: int = INNER_FOLDS,
+) -> tuple[lgb.Booster, int]:
+    """Model on all labelled pairs, rounds selected by grouped CV over all sequences."""
+    X, y = result["X"], result["y"]
+    rounds, _ = select_rounds(X, y, result["group_a"], result["group_b"],
+                              result["image_groups"], "final", inner_folds, max_rounds,
+                              params)  # fmt: skip
+    return train(X, y, "final", rounds=rounds, params=params), rounds
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -218,7 +282,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dataset", default="cvc-clinicDB")
     ap.add_argument("--features", default="all", choices=["all", "box", "image"])
     ap.add_argument("--folds", type=int, default=FOLDS)
-    ap.add_argument("--rounds", type=int, default=ROUNDS)
+    ap.add_argument("--inner-folds", type=int, default=INNER_FOLDS)
+    ap.add_argument("--max-rounds", type=int, default=ROUNDS)
     args = ap.parse_args(argv)
 
     pairs_path = tables.FEATURES_DIR / f"pairs_{args.dataset}.npz"
@@ -233,11 +298,15 @@ def main(argv: list[str] | None = None) -> int:
 
     pairs = tables.read_arrays(pairs_path)
     t0 = time.monotonic()
-    result = cross_validate(pairs, args.features, args.folds, args.rounds, out=tmp)
-    final = train(result["X"], result["y"], "final", rounds=args.rounds)
+    result = cross_validate(pairs, args.features, args.folds, args.max_rounds, out=tmp,
+                            inner_folds=args.inner_folds)  # fmt: skip
+    final, final_rounds = train_final(result, args.max_rounds, inner_folds=args.inner_folds)
     final.save_model(str(tmp / "final.txt"))
 
-    metrics = result["metrics"] | {"seconds": round(time.monotonic() - t0, 1)}
+    metrics = result["metrics"] | {
+        "final_rounds": final_rounds,
+        "seconds": round(time.monotonic() - t0, 1),
+    }
     if metrics["pooled"]["pairs"] == 0:
         print("no validation pairs produced", file=sys.stderr)
         return 1
