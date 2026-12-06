@@ -3,8 +3,8 @@
 Group repeated and near-identical images in medical imaging datasets into **scenes**,
 so that train/test splits keep every scene on one side and do not leak.
 
-> **Status:** early. Datasets download; nothing below the *Data* section is implemented
-> yet. Sections marked *(planned)* describe the intended design.
+> **Status:** early. Data download and loading (WP0) work; sections marked *(planned)*
+> describe the intended design and are not implemented yet.
 
 ## Why
 
@@ -121,7 +121,16 @@ data/
     └── CVC-ColonDB/{images,masks}/
 ```
 
-`src/foldlink/main.py` currently downloads ColonDB only; ClinicDB was fetched by hand.
+Download both (skips any that already exist; writes `provenance.json` next to the data):
+
+```sh
+uv run python -m foldlink.download              # or: ... download cvc-clinicDB
+```
+
+Load them in code with `foldlink.data.load_dataset("cvc-clinicDB")`, which returns one
+record per image: `dataset, image_id, image_path, mask_path, group_id`. Note that the
+ClinicDB `metadata.csv` points TIFF files at `TIFF/`, while the folder is `TIF/`; the
+loader uses the PNG copies only.
 
 ## Usage *(planned)*
 
@@ -134,12 +143,30 @@ uv run foldlink scenes   data/cvc-colonDB -o scenes.csv
 
 ## Roadmap
 
-- [x] Download datasets
-- [ ] Box feature extraction from masks
-- [ ] Image feature extraction
-- [ ] Pair construction and labels from `sequence_id`
-- [ ] LightGBM pairwise model with grouped CV
-- [ ] Graph clustering and threshold tuning
-- [ ] Ablation: box-only vs. image-only vs. combined
-- [ ] Leak-size experiment with a segmentation model
-- [ ] CLI
+Work packages, with dependencies after the arrow. WP1 and WP2 can run in parallel;
+WP6–WP9 can run in any order once WP5 is done.
+
+- [x] **WP0 – Data loading.** One loader for both datasets yielding
+  `dataset, image_id, image_path, mask_path, group_id` (`sequence_id` for ClinicDB, none
+  for ColonDB). Download script that fetches both into `data/`.
+- [ ] **WP1 – Box features** ← WP0. Connected components per mask; relative width,
+  height, area, aspect ratio, centre, centre offset, box count. Defined behaviour for
+  empty and multi-box masks. Cached with a provenance record.
+- [ ] **WP2 – Image features** ← WP0. Perceptual hash, colour histogram, 32×32 grayscale
+  thumbnail. Cached with a provenance record.
+- [ ] **WP3 – Pairs and labels** ← WP1, WP2. Pair features over all ClinicDB pairs
+  (~187k); positive when both frames share a `sequence_id`. Report class balance
+  (~3 % positives expected).
+- [ ] **WP4 – Pairwise LightGBM** ← WP3. `GroupKFold` by sequence; negative pairs that
+  straddle a train/validation boundary are dropped. Out-of-fold predictions, PR-AUC,
+  per-fold logging.
+- [ ] **WP5 – Clustering** ← WP4. Connected components and average linkage, threshold
+  tuned on out-of-fold predictions; ARI/NMI against `sequence_id`; `scenes.csv`.
+- [ ] **WP6 – Ablation** ← WP5. Box-only vs. image-only vs. combined; comparison table and
+  PR curves.
+- [ ] **WP7 – ColonDB inference and audit** ← WP5. Contact sheets per predicted scene for
+  visual review; check for duplicates across ClinicDB and ColonDB.
+- [ ] **WP8 – Leak-size experiment** ← WP5. Segmentation model (small U-Net with a
+  pretrained encoder) under a random vs. a scene-grouped split; Dice/IoU gap. Open
+  question: whether ColonDB is held out as the final test set.
+- [ ] **WP9 – CLI** ← WP5. `features`, `train`, `scenes` subcommands.
