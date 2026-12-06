@@ -86,3 +86,16 @@ reported, whatever their direction.
 1. `python -m foldlink.infer --dataset cvc-colonDB` (scenes and cross-dataset duplicates)
 2. `python -m foldlink.segment external --dataset cvc-colonDB`
 3. Report.
+
+## Post-freeze notes (added after the evaluation; decisions above unchanged)
+
+1. **Cross-dataset duplicate rule.** The rule in section 2 flagged 277 of 380 ColonDB
+   images. A visual audit of the highest-scoring pairs (probability 0.73–0.77, none
+   higher) found no duplicates: the pairwise classifier, trained on pairs within
+   ClinicDB, is not calibrated for pairs across datasets, and the maximum over 612
+   comparisons amplifies this. Both registered analyses are reported; the all-images
+   analysis is the more meaningful one.
+2. **Training logs.** The full WP8 runs (`cv` for all three splits, `final`, `compare`)
+   were launched with an erroneous shell redirection that discarded their per-step log.
+   Their outputs and provenance records (commit `5b944d9`, tag `freeze-1`, clean tree)
+   are unaffected; the smoke-test log shows the per-step format.

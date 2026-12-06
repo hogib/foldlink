@@ -106,6 +106,37 @@ def chart_pr_curves(path: Path) -> None:
     save_rgb(fig, path)
 
 
+def chart_leakage(path: Path) -> None:
+    seg = ROOT / "data/segmentation"
+    cmp_ = json.loads((seg / "compare/summary.json").read_text())
+    ext = json.loads((seg / "external_cvc-colonDB/summary.json").read_text())["all_images"]
+    rows = [
+        ("Random split (CV)", cmp_["dice_random"]),
+        ("foldlink scene split (CV)", cmp_["dice_scene"]),
+        ("True-sequence split (CV)", cmp_["dice_sequence"]),
+        ("Held-out CVC-ColonDB", ext["dice"]),
+    ]
+    fig, ax = plt.subplots(figsize=(6.8, 3.3), constrained_layout=True)
+    for k, (label, e) in enumerate(rows):
+        y = len(rows) - 1 - k
+        lo, hi = e["ci95"]
+        ax.plot([lo, hi], [y, y], color=BLUE, linewidth=2, solid_capstyle="round")
+        ax.plot(e["estimate"], y, "o", markersize=8, color=BLUE)
+        ax.text(1.005, y, f"{e['estimate']:.3f}  [{lo:.3f}, {hi:.3f}]", va="center",
+                fontsize=9, color=INK)  # fmt: skip
+    ax.axhline(0.5, color=RULE, linewidth=1)
+    ax.set_yticks(range(len(rows)), [r[0] for r in rows][::-1], fontsize=10)
+    ax.set_xlim(0.55, 1.18)
+    ax.set_xticks([0.6, 0.7, 0.8, 0.9, 1.0])
+    ax.set_xlabel("Mean Dice, 95 % bootstrap interval")
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    ax.grid(axis="x", color=RULE, linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.set_ylim(-0.6, len(rows) - 0.4)
+    save_rgb(fig, path)
+
+
 def chart_forest(path: Path) -> None:
     s = json.loads((REPORTS / "bootstrap_cvc-clinicDB/summary.json").read_text())
     rows = [
@@ -249,6 +280,12 @@ def build() -> Path:
     pr_png, forest_png = BUILD / "pr_curves.png", BUILD / "forest.png"
     chart_pr_curves(pr_png)
     chart_forest(forest_png)
+    leak_png = BUILD / "leakage.png"
+    chart_leakage(leak_png)
+    seg = ROOT / "data/segmentation"
+    cmp_ = json.loads((seg / "compare/summary.json").read_text())
+    ext = json.loads((seg / "external_cvc-colonDB/summary.json").read_text())
+    colon = json.loads((ROOT / "data/scenes/frozen_cvc-colonDB/summary.json").read_text())
 
     model = json.loads((MODELS / "pairwise_cvc-clinicDB_all/metrics.json").read_text())
     single = model["baseline_best_single_feature"]
@@ -370,8 +407,10 @@ def build() -> Path:
         ["Boosting rounds", "Chosen by a nested grouped CV inside each training split"],
         ["Clustering threshold", "For each fold, chosen on the other folds only"],
         ["Uncertainty", "Bootstrap over sequences, the independent unit, not over pairs"],
+        ["Held-out test", "CVC-ColonDB used once, after a registered protocol and a "
+                          "git-tagged freeze; the code refuses it otherwise"],
         ["Reproducibility", "Every output stores commit, parameters, package versions and "
-                            "input file hashes; 71 unit tests"],
+                            "input file hashes; 83 unit tests"],
     ]  # fmt: skip
     table(c, rows, MARGIN, H - 116, [230, tw - 230], size=14, align_right_from=9)
     para(c, "Example: a fixed 300-round budget overfits (validation loss bottoms out at "
@@ -384,7 +423,7 @@ def build() -> Path:
     table(c, [
         ["Dataset", "Images", "Resolution", "Sequence IDs", "Role"],
         ["CVC-ClinicDB", "612", "384 × 288", "Yes (29)", "Training and evaluation"],
-        ["CVC-ColonDB", "380", "574 × 500", "No", "Inference (next step)"],
+        ["CVC-ColonDB", "380", "574 × 500", "No", "Held-out test set"],
     ], MARGIN, H - 120, [200, 110, 150, 150, tw - 610], size=14, align_right_from=1)  # fmt: skip
     para(c, "<b>Data quality issues found and handled</b>", MARGIN, H - 250, tw, style(15))
     bullets(c, [
@@ -475,39 +514,85 @@ def build() -> Path:
             "intervals reflect variation over the 29 sequences.",
          MARGIN, 84, iw, style(10, INK_2))  # fmt: skip
 
+    # Leakage magnitude
+    c = deck.slide("Result 5: random splits inflate Dice by 0.12",
+                   "U-Net, one fixed recipe, 5-fold CV on ClinicDB; nothing tuned on validation data")  # fmt: skip
+    iw = 540
+    c.drawImage(str(leak_png), MARGIN - 8, 150, iw, iw * 3.3 / 6.8)
+    x = MARGIN + iw + 16
+    r, sc = cmp_["dice_random_minus_sequence"], cmp_["dice_scene_minus_sequence"]
+    bullets(c, [x.replace("-0.", "−0.") for x in [
+        f"<b>Random split:</b> {r['estimate']:+.3f} Dice over the sequence-grouped "
+        f"reference [{r['ci95'][0]:+.3f}, {r['ci95'][1]:+.3f}].",
+        f"<b>foldlink scene split:</b> {sc['estimate']:+.3f} "
+        f"[{sc['ci95'][0]:+.3f}, {sc['ci95'][1]:+.3f}]: the inflation is gone, "
+        "without any metadata.",
+        f"Held-out ColonDB Dice is {ext['all_images']['dice']['estimate']:.3f}: the grouped "
+        "estimate is far closer; the rest of the gap is partly domain shift.",
+    ]], x, H - 130, W - MARGIN - x, size=13, gap=10)  # fmt: skip
+    para(c, "Intervals: paired bootstrap over the 29 sequences (CV) and over the frozen "
+            "ColonDB scenes (held-out), 2,000 replicates.", MARGIN, 136, iw,
+         style(10, INK_2))  # fmt: skip
+
+    # Held-out evaluation and the duplicate rule
+    c = deck.slide("Result 6: the held-out test, and a rule that failed",
+                   "CVC-ColonDB, evaluated once under the registered protocol")  # fmt: skip
+    def erow(key, label):
+        e = ext[key]
+        return [label, str(e["images"]), f"{e['dice']['estimate']:.3f}",
+                f"[{e['dice']['ci95'][0]:.3f}, {e['dice']['ci95'][1]:.3f}]"]  # fmt: skip
+    table(c, [
+        ["Analysis", "Images", "Dice", "95 % CI"],
+        erow("all_images", "All images (registered sensitivity analysis)"),
+        erow("primary_excluding_cross_duplicates",
+             "Flagged duplicates excluded (registered primary)"),
+    ], MARGIN, H - 116, [520, 100, 100, tw - 720], size=14)  # fmt: skip
+    bullets(c, [
+        f"The registered duplicate rule flagged <b>{colon['cross_duplicates']} of "
+        f"{colon['images']}</b> ColonDB images as copies of ClinicDB images.",
+        "A visual audit of the strongest matches (probability 0.73–0.77; none higher) "
+        "found <b>different polyps in different scenes</b>: no real duplicates.",
+        "The pairwise model was trained only within ClinicDB; its probabilities are not "
+        "calibrated across datasets. The flag selected the least ClinicDB-like images, "
+        "hence the lower primary score.",
+        "Both analyses are reported as registered; the all-images result is the meaningful "
+        "one. Cross-dataset use needs recalibration.",
+    ], MARGIN, H - 250, tw, size=14, gap=6)  # fmt: skip
+
     # 12 Take-aways
     c = deck.slide("Take-aways")
     items = [
+        ("Random splits overstate segmentation quality; foldlink fixes it.",
+         f"Random CV inflates Dice by {cmp_['dice_random_minus_sequence']['estimate']:.2f}; "
+         "splitting by foldlink scenes matches the true-sequence split, without metadata."),
         ("Near-duplicate groups can be recovered from the data.",
          f"{rf['pooled']['pair_recall']:.1%} of same-sequence pairs kept together on unseen "
-         "folds, without any metadata."),
+         "folds."),
         ("Bounding-box metadata alone is not enough.",
-         "Lesion geometry carries real signal, but appearance features carry most of it."),
-        ("A simple colour-histogram distance is a strong baseline.",
-         "The learned combination is not yet distinguishable from it on 29 sequences."),
-        ("Evaluation design matters as much as the model.",
-         "Every selection step is grouped by sequence; otherwise the leak detector leaks."),
+         "Appearance features carry most of the signal; a colour-histogram distance is a "
+         "strong baseline."),
+        ("Within-dataset calibration does not transfer across datasets.",
+         "The registered cross-dataset duplicate rule failed; reported as such."),
     ]  # fmt: skip
-    y = H - 120
+    y = H - 116
     for k, (head, body) in enumerate(items, 1):
         c.setFillColor(HexColor(BLUE))
         c.setFont("DejaVu-Bold", 22)
         c.drawString(MARGIN, y - 22, str(k))
         h1 = para(c, f"<b>{head}</b>", MARGIN + 36, y, tw - 36, style(17))
         h2 = para(c, body, MARGIN + 36, y - h1 - 2, tw - 36, style(14, INK_2))
-        y -= h1 + h2 + 24
+        y -= h1 + h2 + 18
 
     # 13 Next steps
     c = deck.slide("Next steps")
     bullets(c, [
-        "<b>Leakage magnitude.</b> Train a segmentation model under a random and a "
-        "scene-grouped split of ClinicDB; the Dice/IoU gap measures the optimism foldlink "
-        "removes.",
-        "<b>Second dataset.</b> Apply the trained pipeline to CVC-ColonDB, audit the scenes "
-        "visually and look for duplicates across the two datasets.",
-        "<b>More annotated sequences.</b> The open comparisons need more sequences, not "
-        "more modelling on ClinicDB alone.",
-        "<b>Open decision.</b> Whether CVC-ColonDB is reserved as a held-out test set.",
+        "<b>Cross-dataset calibration.</b> Train or calibrate the pairwise model on pairs "
+        "spanning datasets, so duplicates between datasets can be detected reliably.",
+        "<b>More annotated sequences.</b> Settle the open comparisons (box features, learned "
+        "model vs. histogram) on further datasets with sequence annotations.",
+        "<b>Robustness of the leakage result.</b> Repeat WP8 with more seeds and other "
+        "architectures.",
+        "<b>Packaging.</b> A command-line tool that turns an image folder into scene IDs.",
     ], MARGIN, H - 120, tw, size=16, gap=14)  # fmt: skip
 
     # 14 Close

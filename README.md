@@ -7,10 +7,10 @@ endoscopy video, and assigns each image a scene identifier. Splitting a dataset 
 rather than by image keeps near-duplicates on the same side of every train/test boundary
 and removes a common source of inflated evaluation results.
 
-> **Project status:** under active development. The full pipeline from raw data to scene
-> assignments, the feature ablation and its statistical analysis (work packages 0–6)
-> are complete and evaluated on CVC-ClinicDB; inference on a second dataset and the
-> downstream leakage experiment are next. See [Roadmap](#roadmap).
+> **Project status:** the pipeline, its ablation and the leakage experiment are complete.
+> Development used CVC-ClinicDB only; CVC-ColonDB was held out and evaluated once under a
+> protocol registered before the freeze (git tag `freeze-1`, [PROTOCOL.md](PROTOCOL.md)).
+> See [Roadmap](#roadmap).
 
 ## Contents
 
@@ -92,8 +92,59 @@ threshold that keeps at least 95 % of same-sequence pairs together).
 
 ## Results to date
 
-All results are on CVC-ClinicDB with five-fold cross-validation grouped by video
-sequence.
+Development results are on CVC-ClinicDB with five-fold cross-validation grouped by video
+sequence; the held-out results are on CVC-ColonDB, evaluated once after the freeze.
+
+### Leakage magnitude (WP8)
+
+A U-Net (ImageNet-pretrained ResNet-34 encoder) was trained with one fixed recipe and
+cross-validated on ClinicDB under three split types. Nothing was tuned on validation
+data. Intervals come from a paired bootstrap over sequences (2,000 replicates).
+
+| Cross-validation split | Mean Dice [95 % CI] | Mean IoU [95 % CI] |
+|---|---|---|
+| Random (images shuffled) | 0.925 [0.907, 0.941] | 0.874 [0.850, 0.895] |
+| foldlink scenes (no metadata) | 0.807 [0.747, 0.861] | 0.731 [0.660, 0.795] |
+| True sequences (reference) | 0.804 [0.744, 0.856] | 0.729 [0.663, 0.790] |
+
+| Difference from the sequence-grouped reference | Dice [95 % CI] | IoU [95 % CI] |
+|---|---|---|
+| Random split | **+0.121** [0.074, 0.174] | **+0.145** [0.092, 0.205] |
+| foldlink scene split | +0.004 [−0.030, 0.046] | +0.002 [−0.032, 0.043] |
+
+- **A random split inflates Dice by 0.12** relative to an honest, sequence-grouped split.
+- **foldlink's scene split removes that inflation without any metadata:** its estimate is
+  indistinguishable from the sequence-grouped reference.
+
+### Held-out evaluation on CVC-ColonDB
+
+One model trained on all of ClinicDB with the same recipe, evaluated once on ColonDB
+(intervals: bootstrap over the frozen ColonDB scenes).
+
+| Analysis | Images | Mean Dice [95 % CI] | Mean IoU [95 % CI] |
+|---|---|---|---|
+| All images (registered sensitivity analysis) | 380 | 0.721 [0.627, 0.785] | 0.646 [0.549, 0.714] |
+| Excluding flagged cross-dataset duplicates (registered primary analysis) | 103 | 0.555 [0.407, 0.661] | 0.485 [0.345, 0.590] |
+
+Against the external Dice of 0.721, the random-split estimate (0.925) is off by 0.20
+and the scene-grouped estimate (0.807) by 0.09. Part of the remaining gap reflects the
+domain difference between the two datasets rather than leakage.
+
+**The registered cross-dataset duplicate rule did not work, and the primary analysis
+should be read with that in mind.** The rule flagged a ColonDB image when its highest
+same-scene probability to any of the 612 ClinicDB images reached 0.15. It flagged 277 of
+380 images. A post-freeze visual audit of the highest-scoring pairs (probability
+0.73–0.77) found different polyps in different scenes: none was a duplicate, and no pair
+exceeded 0.77, whereas true duplicates within ClinicDB reach probabilities near 1. The
+classifier was trained on pairs within one dataset only, and its probabilities are not
+calibrated for pairs across datasets; taking the maximum over 612 comparisons
+compounds this. The flag therefore acts as a similarity-to-ClinicDB filter, and the 103
+remaining images are the least ClinicDB-like and hardest. Both analyses are reported as
+registered; the all-images analysis is the more meaningful one. Applying foldlink across
+datasets requires recalibration, which is future work.
+
+Frozen foldlink grouped the 380 ColonDB images into 76 scenes (largest: 44 images;
+28 single images).
 
 ### Pairwise classifier (WP4)
 
@@ -236,7 +287,7 @@ per-feature results to `data/features/pairs_cvc-clinicDB.report.json`.
 | Dataset | Source | Images | Resolution | Sequence IDs | Role |
 |---|---|---|---|---|---|
 | CVC-ClinicDB | [Kaggle: `balraj98/cvcclinicdb`](https://www.kaggle.com/datasets/balraj98/cvcclinicdb) | 612 | 384×288 | Yes (29) | Training and ground truth |
-| CVC-ColonDB | [Kaggle: `longvil/cvc-colondb`](https://www.kaggle.com/datasets/longvil/cvc-colondb) | 380 | 574×500 | No | Inference |
+| CVC-ColonDB | [Kaggle: `longvil/cvc-colondb`](https://www.kaggle.com/datasets/longvil/cvc-colondb) | 380 | 574×500 | No | Held-out test set |
 
 Both are polyp segmentation datasets derived from colonoscopy video. They are not
 redistributed with this repository; consult the original dataset publications for terms
@@ -303,6 +354,18 @@ uv run python -m foldlink.ablation     # table.md, pr_curves.png, summary.json
 uv run python -m foldlink.bootstrap    # table.md, summary.json
 ```
 
+Leakage experiment (needs a GPU and the optional `seg` dependencies) and the held-out
+evaluation, which refuses to run unless the checked-out commit carries a `freeze` tag:
+
+```sh
+uv sync --extra seg
+for s in random scene sequence; do uv run python -m foldlink.segment cv --split $s; done
+uv run python -m foldlink.segment final
+uv run python -m foldlink.segment compare
+uv run python -m foldlink.infer --dataset cvc-colonDB        # frozen scenes, duplicate check
+uv run python -m foldlink.segment external --dataset cvc-colonDB
+```
+
 Every generated file is accompanied by a `.provenance.json` record containing the
 command line, parameters, git commit, package versions and SHA-256 hashes of all
 inputs.
@@ -326,6 +389,8 @@ src/foldlink/
 ├── cluster.py      scene clustering and threshold selection  (WP5)
 ├── ablation.py     feature-group ablation report             (WP6)
 ├── bootstrap.py    sequence-level bootstrap                  (WP6)
+├── infer.py        frozen foldlink on new datasets           (WP7)
+├── segment.py      segmentation leakage experiment           (WP8)
 ├── tables.py       feature table I/O
 └── provenance.py   provenance records for generated files
 tests/              unit tests and checks against the real datasets
@@ -342,6 +407,8 @@ tests/              unit tests and checks against the real datasets
 3. **Leakage magnitude:** a segmentation model trained and evaluated under a random split
    and under a scene-grouped split. The difference in Dice and IoU quantifies the
    optimism that foldlink removes, and is the primary measure of its practical value.
+4. **Held-out evaluation:** the registered protocol for CVC-ColonDB, fixed before it was
+   used, is in [PROTOCOL.md](PROTOCOL.md).
 
 ## Roadmap
 
@@ -354,12 +421,12 @@ tests/              unit tests and checks against the real datasets
 | 4 | Pairwise LightGBM with group-aware cross-validation | 3 | Done |
 | 5 | Scene clustering and threshold selection | 4 | Done |
 | 6 | Feature-group ablation (box / image / combined) and bootstrap | 5 | Done |
-| 7 | Inference on CVC-ColonDB and visual audit; cross-dataset duplicates | 5 | Planned |
-| 8 | Leakage magnitude experiment with a segmentation model | 5 | Planned |
+| 7 | Inference on CVC-ColonDB; cross-dataset duplicate check | 5 | Done (cross-dataset calibration open) |
+| 8 | Leakage magnitude experiment with a segmentation model | 5 | Done |
 | 9 | Command-line interface | 5 | Planned |
 
-Open design question: whether CVC-ColonDB is reserved as a final held-out test set,
-which determines the scope of WP7 and WP8.
+Next steps: calibrate the pairwise classifier for pairs across datasets, and extend the
+evaluation to further datasets with sequence annotations.
 
 ## License
 
