@@ -3,7 +3,7 @@
 Group repeated and near-identical images in medical imaging datasets into **scenes**,
 so that train/test splits keep every scene on one side and do not leak.
 
-> **Status:** early. Data download and loading (WP0) work; sections marked *(planned)*
+> **Status:** early. Data download and loading (WP0) and box features (WP1) work; sections marked *(planned)*
 > describe the intended design and are not implemented yet.
 
 ## Why
@@ -149,7 +149,7 @@ WP6–WP9 can run in any order once WP5 is done.
 - [x] **WP0 – Data loading.** One loader for both datasets yielding
   `dataset, image_id, image_path, mask_path, group_id` (`sequence_id` for ClinicDB, none
   for ColonDB). Download script that fetches both into `data/`.
-- [ ] **WP1 – Box features** ← WP0. Connected components per mask; relative width,
+- [x] **WP1 – Box features** ← WP0. Connected components per mask; relative width,
   height, area, aspect ratio, centre, centre offset, box count. Defined behaviour for
   empty and multi-box masks. Cached with a provenance record.
 - [ ] **WP2 – Image features** ← WP0. Perceptual hash, colour histogram, 32×32 grayscale
