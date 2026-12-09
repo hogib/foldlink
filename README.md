@@ -265,6 +265,7 @@ Values are ROC AUC; 0.5 corresponds to chance.
 | Image | Perceptual hash, Hamming distance | 0.778 |
 | Image | Difference hash, Hamming distance | 0.774 |
 | Box | Aspect ratio, absolute log ratio | 0.729 |
+| Box | Aspect ratio, absolute difference | 0.720 |
 | Box | Box height difference | 0.710 |
 | Box | Box area, absolute log ratio | 0.707 |
 | Box | Centroid displacement | 0.692 |

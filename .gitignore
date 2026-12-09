@@ -17,3 +17,17 @@ slides/build/
 slides/*.pdf
 paper/
 
+
+# Paper source and literature (publisher PDFs must never be pushed)
+/main.tex
+/Sections/
+/litreview/
+/references.bib
+/figures/
+/main.pdf
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.synctex.gz
