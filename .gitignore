@@ -15,3 +15,5 @@ data/
 # Slide outputs (embed dataset frames; not redistributed)
 slides/build/
 slides/*.pdf
+paper/
+
