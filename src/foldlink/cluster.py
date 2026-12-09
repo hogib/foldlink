@@ -202,7 +202,7 @@ def run(oof: dict[str, np.ndarray], groups: np.ndarray, thresholds=THRESHOLDS) -
                 "folds": per_fold,
                 "pooled": evaluate(groups[done], scene[done]),
                 "deploy_threshold": float(thresholds[int(np.argmax(curve))]),
-                "curve": {f"{t:.2f}": {"ari": float(np.mean([grid[k][n]["ari"] for k in everything])),
+                "curve": {f"{t:.6g}": {"ari": float(np.mean([grid[k][n]["ari"] for k in everything])),
                                        "pair_precision": _micro([grid[k][n] for k in everything])[0],
                                        "pair_recall": _micro([grid[k][n] for k in everything])[1]}
                           for n, t in enumerate(thresholds)},

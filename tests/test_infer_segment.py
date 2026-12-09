@@ -133,3 +133,64 @@ def test_resize_prob():
     assert resize_prob(p, (288, 384)) is p
     out = resize_prob(p, (500, 574))
     assert out.shape == (500, 574) and np.allclose(out, 0.7)
+
+
+@pytest.mark.parametrize("split", ["histogram", "hdbscan"])
+def test_baseline_scene_splits_keep_scenes_together(split, tmp_path, monkeypatch):
+    from foldlink import segment
+
+    groups = np.repeat(np.arange(10), 4)
+    recs = records(groups)
+    path, column = segment.GROUPED[split]
+    scenes = tmp_path / "scenes.csv"
+    with open(scenes, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["image_id", column])
+        w.writeheader()
+        for r in recs:  # scenes merge sequence triples
+            w.writerow({"image_id": r.image_id, column: r.group_id // 3})
+    monkeypatch.setitem(segment.GROUPED, split, (scenes, column))
+    folds = split_folds(recs, split, n_folds=3)
+    for trn, val in folds:
+        assert not set(groups[trn] // 3) & set(groups[val] // 3)
+
+
+@pytest.mark.parametrize("arch", ["unet_r34", "deeplabv3p_r50"])
+def test_architectures_build_and_keep_resolution(arch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("segmentation_models_pytorch")
+    from foldlink.segment import ARCHS, RECIPE, SIZE, build_model
+
+    cls, encoder = ARCHS[arch]
+    model = build_model(RECIPE | {"arch": cls, "encoder": encoder, "encoder_weights": None}).eval()
+    with torch.no_grad():
+        out = model(torch.zeros(1, 3, *SIZE))
+    assert out.shape == (1, 1, *SIZE)
+
+
+def test_robust_compare_averages_seeds(tmp_path, monkeypatch):
+    import json
+
+    from foldlink import segment
+
+    monkeypatch.setattr(segment, "SEG_DIR", tmp_path)
+    monkeypatch.setattr(segment, "ROBUST_DIR", tmp_path / "robust")
+    ids, seqs = [str(k) for k in range(12)], np.repeat(np.arange(4), 3)
+    dice = {"sequence": 0.7, "random": 0.9, "scene": 0.72, "histogram": 0.75, "hdbscan": 0.85}
+    for seed, shift in [(0, 0.0), (1, 0.02)]:
+        for split, d in dice.items():
+            out = tmp_path / "robust" / f"unet_r34_s{seed}" / f"cv_{split}"
+            out.mkdir(parents=True)
+            with open(out / "per_image.csv", "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["image_id", "sequence_id", "fold", "dice", "iou"])
+                w.writeheader()
+                for i, s in zip(ids, seqs):
+                    w.writerow({"image_id": i, "sequence_id": s, "fold": 0,
+                                "dice": d + shift, "iou": d})  # fmt: skip
+    assert segment.cmd_robust_compare() == 0
+    summary = json.loads((tmp_path / "robust" / "compare" / "summary.json").read_text())
+    u = summary["unet_r34"]
+    assert u["seeds"] == [0, 1] and "deeplabv3p_r50" not in summary
+    assert u["dice_sequence"]["estimate"] == pytest.approx(0.71)
+    assert u["dice_random_minus_sequence"]["estimate"] == pytest.approx(0.2)
+    assert u["dice_random_minus_sequence"]["ci95"] == pytest.approx([0.2, 0.2])
+    assert u["per_seed_dice"]["scene"] == pytest.approx({"0": 0.72, "1": 0.74})

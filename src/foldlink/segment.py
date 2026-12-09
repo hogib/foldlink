@@ -19,6 +19,12 @@ Metrics are per image at the native mask resolution (Dice and IoU of the mask bi
     uv run python -m foldlink.segment final
     uv run python -m foldlink.segment compare
     uv run python -m foldlink.segment external --dataset cvc-colonDB   # after the freeze
+
+Robustness grid (post-freeze, ClinicDB only): ``cv --arch A --seed S`` trains with the
+same recipe but architecture A and seed S (folds stay those of seed 0, so seeds vary the
+training only) and also accepts the baseline scene splits ``histogram`` and ``hdbscan``;
+outputs go to ``robust/<arch>_s<seed>/``. ``robust-compare`` averages each image over
+seeds and bootstraps the optimism over sequences, per architecture.
 """
 
 import argparse
@@ -46,6 +52,16 @@ SPLITS = ("random", "scene", "sequence")
 FOLDS = 5
 SCENES_CSV = Path("data/scenes/pairwise_cvc-clinicDB_image/scenes.csv")
 SCENE_COLUMN = "scene_average_recall95"
+GROUPED = {  # scene-based split -> (scenes.csv, column)
+    "scene": (SCENES_CSV, SCENE_COLUMN),
+    "histogram": (Path("data/scenes/baseline_histogram_cvc-clinicDB/scenes.csv"),
+                  "scene_average_recall95"),
+    "hdbscan": (Path("data/scenes/baseline_dinov2_hdbscan_cvc-clinicDB/scenes.csv"),
+                "scene_hdbscan_ari"),
+}  # fmt: skip
+ROBUST_SPLITS = SPLITS + ("histogram", "hdbscan")
+ARCHS = {"unet_r34": ("Unet", "resnet34"), "deeplabv3p_r50": ("DeepLabV3Plus", "resnet50")}
+ROBUST_DIR = SEG_DIR / "robust"
 RECIPE = {
     "encoder": "resnet34",
     "encoder_weights": "imagenet",
@@ -108,9 +124,11 @@ def split_folds(
         return list(KFold(n_folds, shuffle=True, random_state=seed).split(np.arange(n)))
     if split == "sequence":
         groups = np.array([r.group_id for r in records])
-    elif split == "scene":
-        with open(scenes_csv, newline="") as f:
-            scene = {row["image_id"]: int(row[SCENE_COLUMN]) for row in csv.DictReader(f)}
+    elif split in GROUPED:
+        path, column = GROUPED[split]
+        path = scenes_csv if split == "scene" else path
+        with open(path, newline="") as f:
+            scene = {row["image_id"]: int(row[column]) for row in csv.DictReader(f)}
         groups = np.array([scene[r.image_id] for r in records])
     else:
         raise ValueError(f"unknown split {split!r}")
@@ -147,7 +165,8 @@ def _device():
 def build_model(recipe: dict):
     import segmentation_models_pytorch as smp
 
-    return smp.Unet(recipe["encoder"], encoder_weights=recipe["encoder_weights"], classes=1)
+    cls = getattr(smp, recipe.get("arch", "Unet"))
+    return cls(recipe["encoder"], encoder_weights=recipe["encoder_weights"], classes=1)
 
 
 def _batch(images, masks, idx, device, gen=None):
@@ -262,12 +281,17 @@ def _write_rows(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def cmd_cv(split: str, smoke: bool) -> int:
+def cmd_cv(split: str, smoke: bool, arch: str = "unet_r34", seed: int | None = None) -> int:
     recipe = RECIPE | ({"epochs": 1} if smoke else {})
+    name = f"{'smoke_' if smoke else ''}cv_{split}"
+    if seed is not None:  # robustness grid
+        cls, encoder = ARCHS[arch]
+        recipe |= {"arch": cls, "encoder": encoder, "seed": seed}
+        name = f"robust/{arch}_s{seed}/{name}"
     records = load_dataset(DEV_DATASET)
     images, masks = load_images(records), load_masks(records)
-    folds = split_folds(records, split, seed=recipe["seed"])
-    target, tmp = _target(f"{'smoke_' if smoke else ''}cv_{split}")
+    folds = split_folds(records, split, seed=RECIPE["seed"])  # same folds for every seed
+    target, tmp = _target(name)
     rows, per_fold = [], []
     for k, (trn, val) in enumerate(folds[:1] if smoke else folds):
         model = train_model(images, masks, trn, recipe, f"{split} fold {k}",
@@ -287,8 +311,9 @@ def cmd_cv(split: str, smoke: bool) -> int:
                "iou": float(np.mean([r["iou"] for r in rows]))}  # fmt: skip
     _write_rows(tmp / "per_image.csv", rows)
     (tmp / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    provenance.write(tmp / "provenance.json", {"command": "cv", "split": split,
-                     "smoke": smoke, "recipe": recipe}, inputs=[SCENES_CSV])  # fmt: skip
+    scenes = [GROUPED[split][0]] if seed is not None and split in GROUPED else [SCENES_CSV]
+    provenance.write(tmp / "provenance.json", {"command": "cv", "split": split, "arch": arch,
+                     "smoke": smoke, "recipe": recipe}, inputs=scenes)  # fmt: skip
     tmp.rename(target)
     print(f"done: {split} Dice {metrics['dice']:.4f} IoU {metrics['iou']:.4f} -> {target}",
           flush=True)  # fmt: skip
@@ -339,6 +364,65 @@ def cmd_compare() -> int:
     return 0
 
 
+def _read_per_image(path: Path) -> dict[str, dict]:
+    with open(path, newline="") as f:
+        return {r["image_id"]: r for r in csv.DictReader(f)}
+
+
+def cmd_robust_compare() -> int:
+    """Per architecture: each image's score averaged over the seeds that completed every
+    split, the optimism of each split relative to the sequence split, and 95 % intervals
+    from a bootstrap over sequences (paired). Per-seed means show the spread over seeds."""
+    summary, inputs = {}, []
+    for arch in ARCHS:
+        per: dict[str, dict[int, dict]] = {s: {} for s in ROBUST_SPLITS}
+        for run in sorted(ROBUST_DIR.glob(f"{arch}_s*")):
+            seed = int(run.name.rsplit("_s", 1)[1])
+            for split in ROBUST_SPLITS:
+                path = run / f"cv_{split}" / "per_image.csv"
+                if path.is_file():
+                    per[split][seed] = _read_per_image(path)
+                    inputs.append(path)
+        seeds = sorted(set.intersection(*(set(v) for v in per.values())))
+        if not seeds:
+            print(f"{arch}: no seed has all splits yet", flush=True)
+            continue
+        ref = per["sequence"][seeds[0]]
+        ids = sorted(ref, key=int)
+        groups = np.array([int(ref[i]["sequence_id"]) for i in ids])
+
+        def score(split, seed, m):
+            return np.array([float(per[split][seed][i][m]) for i in ids])
+
+        values = {f"{m}_{s}": np.mean([score(s, k, m) for k in seeds], axis=0)
+                  for m in ("dice", "iou") for s in ROBUST_SPLITS}  # fmt: skip
+        for m in ("dice", "iou"):
+            for s in ROBUST_SPLITS:
+                if s != "sequence":
+                    values[f"{m}_{s}_minus_sequence"] = values[f"{m}_{s}"] - values[f"{m}_sequence"]
+        boot = group_bootstrap(values, groups)
+        entry = {k: {"estimate": float(v.mean()), "ci95": interval(boot[k])}
+                 for k, v in values.items()}  # fmt: skip
+        entry["seeds"] = seeds
+        entry["per_seed_dice"] = {s: {str(k): float(score(s, k, "dice").mean()) for k in seeds}
+                                  for s in ROBUST_SPLITS}  # fmt: skip
+        summary[arch] = entry
+        print(f"== {arch} (seeds {seeds})", flush=True)
+        for s in ROBUST_SPLITS:
+            k = f"dice_{s}" if s == "sequence" else f"dice_{s}_minus_sequence"
+            v = entry[k]
+            print(f"  {k:28s} {v['estimate']:+.4f} [{v['ci95'][0]:+.4f}, {v['ci95'][1]:+.4f}]  "
+                  f"per seed {entry['per_seed_dice'][s]}", flush=True)  # fmt: skip
+    if not summary:
+        print("nothing to compare", file=sys.stderr)
+        return 1
+    target, tmp = _target("robust/compare")
+    (tmp / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    provenance.write(tmp / "provenance.json", {"command": "robust-compare"}, inputs=inputs)
+    tmp.rename(target)
+    return 0
+
+
 def cmd_external(dataset: str, model_path: Path = SEG_DIR / "final" / "model.pt") -> int:
     import torch
 
@@ -386,17 +470,24 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="WP8 segmentation leakage experiment.")
     sub = ap.add_subparsers(dest="command", required=True)
     cv = sub.add_parser("cv")
-    cv.add_argument("--split", choices=SPLITS, required=True)
+    cv.add_argument("--split", choices=ROBUST_SPLITS, required=True)
     cv.add_argument("--smoke", action="store_true")
+    cv.add_argument("--arch", choices=list(ARCHS), default="unet_r34")
+    cv.add_argument("--seed", type=int, help="robustness grid: write to robust/<arch>_s<seed>")
     final = sub.add_parser("final")
     final.add_argument("--smoke", action="store_true")
     sub.add_parser("compare")
+    sub.add_parser("robust-compare")
     ext = sub.add_parser("external")
     ext.add_argument("--dataset", required=True)
     ext.add_argument("--model", type=Path, default=SEG_DIR / "final" / "model.pt")
     args = ap.parse_args(argv)
     if args.command == "cv":
-        return cmd_cv(args.split, args.smoke)
+        if args.split not in SPLITS and args.seed is None:
+            ap.error(f"--split {args.split} needs --seed (robustness grid)")
+        return cmd_cv(args.split, args.smoke, args.arch, args.seed)
+    if args.command == "robust-compare":
+        return cmd_robust_compare()
     if args.command == "final":
         return cmd_final(args.smoke)
     if args.command == "compare":

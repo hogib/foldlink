@@ -344,6 +344,7 @@ dependencies = [
 [package.optional-dependencies]
 seg = [
     { name = "segmentation-models-pytorch" },
+    { name = "timm" },
     { name = "torch" },
 ]
 
@@ -362,6 +363,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.9.1" },
     { name = "scipy", specifier = ">=1.18.1" },
     { name = "segmentation-models-pytorch", marker = "extra == 'seg'", specifier = ">=0.6.0" },
+    { name = "timm", marker = "extra == 'seg'", specifier = ">=1.0.31" },
     { name = "torch", marker = "extra == 'seg'", specifier = ">=2.15.0" },
 ]
 provides-extras = ["seg"]
