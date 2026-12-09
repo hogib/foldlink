@@ -11,7 +11,7 @@ For a dataset it writes, to ``data/scenes/frozen_<dataset>/``:
   counts as a cross-dataset duplicate (probability >= the threshold)
 - ``summary.json`` and ``provenance.json``
 
-Held-out datasets are refused unless HEAD carries a git tag starting with ``freeze``:
+Held-out datasets are refused unless HEAD carries their freeze tag (``foldlink.freeze``):
 this code must not be able to touch a test set before the freeze is declared.
 
     uv run python -m foldlink.infer --dataset cvc-colonDB --reference cvc-clinicDB
@@ -27,7 +27,7 @@ from pathlib import Path
 import lightgbm as lgb
 import numpy as np
 
-from foldlink import provenance, tables
+from foldlink import freeze, provenance, tables
 from foldlink.cluster import SCENES_DIR, cluster
 from foldlink.data import load_dataset
 from foldlink.model import MODELS_DIR
@@ -38,19 +38,15 @@ FROZEN = {
     "method": "average",
     "threshold": 0.15,
 }
-HELD_OUT = frozenset({"cvc-colonDB"})
+HELD_OUT = frozenset(freeze.REQUIRED)
 
 
 def freeze_tags() -> list[str]:
-    tags = provenance._git("tag", "--points-at", "HEAD") or ""
-    return [t for t in tags.split() if t.startswith("freeze")]
+    return freeze.freeze_tags()
 
 
 def require_freeze(dataset: str) -> None:
-    if dataset in HELD_OUT and not freeze_tags():
-        raise PermissionError(
-            f"{dataset} is held out; tag the frozen commit (git tag freeze-...) first"
-        )
+    freeze.require(dataset, freeze_tags())
 
 
 def load_model(model_dir: Path) -> tuple[lgb.Booster, list[str]]:

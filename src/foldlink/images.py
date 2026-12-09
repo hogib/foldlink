@@ -23,7 +23,7 @@ from PIL import Image
 from scipy.fft import dctn
 
 from foldlink import tables
-from foldlink.data import LOADERS, ImageRecord, load_dataset
+from foldlink.data import GATED, LOADERS, ImageRecord, load_dataset
 
 HASH_SIZE = 8
 HIST_BINS = 16
@@ -90,7 +90,7 @@ def hamming(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def main(argv: list[str] | None = None) -> int:
-    names = (argv if argv is not None else sys.argv[1:]) or list(LOADERS)
+    names = (argv if argv is not None else sys.argv[1:]) or [n for n in LOADERS if n not in GATED]
     for name in names:
         records = load_dataset(name)
         arrays = extract(records)

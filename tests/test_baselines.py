@@ -1,6 +1,6 @@
 import numpy as np
 
-from foldlink.baselines import QUANTILES, hdbscan_run, oof_with
+from foldlink.baselines import QUANTILES, hdbscan_labels, hdbscan_run, oof_with
 from foldlink.cluster import run
 
 
@@ -48,3 +48,12 @@ def test_hdbscan_recovers_clean_sequences_and_labels_every_image():
     assert (res["scene"] >= 0).all()
     assert res["pooled"]["ari"] == 1.0
     assert all(f["min_cluster_size"] in (2, 3, 4) for f in res["folds"])
+
+
+def test_hdbscan_leaves_input_intact_and_is_order_free():
+    S, oof, groups = toy(noise=0.15, seed=1)
+    S0 = S.copy()
+    first = hdbscan_labels(S, 2)
+    hdbscan_labels(S, 5)
+    assert np.array_equal(S, S0)
+    assert np.array_equal(hdbscan_labels(S, 2), first)  # same result after other fits

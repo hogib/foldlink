@@ -74,23 +74,37 @@ def oof_with(S: np.ndarray, oof: dict[str, np.ndarray]) -> dict[str, np.ndarray]
             "p": S[oof["i"], oof["j"]]}  # fmt: skip
 
 
-def hdbscan_run(S: np.ndarray, oof: dict, groups: np.ndarray, sizes=HDBSCAN_SIZES) -> dict:
-    """HDBSCAN on 1 - S per fold, min_cluster_size chosen on the other folds by ARI."""
+def hdbscan_labels(S: np.ndarray, min_cluster_size: int) -> np.ndarray:
+    """HDBSCAN on the distances 1 - S; noise points become single-image scenes."""
     from sklearn.cluster import HDBSCAN
 
+    D = np.clip(1 - S, 0, None)
+    # copy=True: with the default (False) HDBSCAN overwrites D in place, so a matrix
+    # reused for several sizes would be corrupted after the first fit
+    lab = HDBSCAN(min_cluster_size=min_cluster_size, metric="precomputed",
+                  copy=True).fit_predict(D)
+    noise = lab < 0
+    lab[noise] = lab.max() + 1 + np.arange(noise.sum())
+    return np.unique(lab, return_inverse=True)[1]
+
+
+def _hdbscan_grid(S, oof, groups, sizes):
     folds = fold_matrices(oof_with(S, oof), groups)
-    preds = []  # [fold][size] -> labels
-    for f in folds:
-        D = np.clip(1 - f["P"], 0, None)
-        row = []
-        for m in sizes:
-            lab = HDBSCAN(min_cluster_size=m, metric="precomputed").fit_predict(D)
-            noise = lab < 0
-            lab[noise] = lab.max() + 1 + np.arange(noise.sum())  # noise -> singletons
-            row.append(np.unique(lab, return_inverse=True)[1])
-        preds.append(row)
+    preds = [[hdbscan_labels(f["P"], m) for m in sizes] for f in folds]  # [fold][size]
     ari = np.array([[evaluate(f["true"], p)["ari"] for p in row]
                     for f, row in zip(folds, preds)])  # fmt: skip
+    return folds, preds, ari
+
+
+def hdbscan_deploy_size(S: np.ndarray, oof: dict, groups: np.ndarray, sizes=HDBSCAN_SIZES) -> int:
+    """min_cluster_size with the best mean ARI over all folds (for a new dataset)."""
+    _, _, ari = _hdbscan_grid(S, oof, groups, sizes)
+    return int(sizes[int(np.argmax(ari.mean(axis=0)))])
+
+
+def hdbscan_run(S: np.ndarray, oof: dict, groups: np.ndarray, sizes=HDBSCAN_SIZES) -> dict:
+    """HDBSCAN on 1 - S per fold, min_cluster_size chosen on the other folds by ARI."""
+    folds, preds, ari = _hdbscan_grid(S, oof, groups, sizes)
     scene, per_fold, offset = np.full(len(groups), -1), [], 0
     for k, f in enumerate(folds):
         m = int(np.argmax(np.delete(ari, k, axis=0).mean(axis=0)))
@@ -100,6 +114,7 @@ def hdbscan_run(S: np.ndarray, oof: dict, groups: np.ndarray, sizes=HDBSCAN_SIZE
         offset += pred.max() + 1
     done = scene >= 0
     return {"hdbscan_ari": {"folds": per_fold, "pooled": evaluate(groups[done], scene[done]),
+                            "deploy_min_cluster_size": int(sizes[int(np.argmax(ari.mean(axis=0)))]),
                             "scene": scene}}  # fmt: skip
 
 

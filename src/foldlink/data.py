@@ -5,6 +5,7 @@ check that every listed file exists and raise instead of returning a partial dat
 """
 
 import csv
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,10 +59,40 @@ def load_colondb(root: Path) -> list[ImageRecord]:
     return _checked(records, root)
 
 
+def load_far(root: Path) -> list[ImageRecord]:
+    """FAR-POLYP-SEG (Zenodo 10.5281/zenodo.20284781), extracted to ``root/Dataset``.
+
+    Only the polyp frames with masks are used (``Patient<N>/Polyp`` with the mask of the
+    same name in ``Patient<N>/BinaryMask``); the group is the patient number. Image ids
+    are 1, 2, ... in order of (patient, file name), so they sort as integers like the
+    other datasets.
+    """
+    base = root / "Dataset"
+    found = []
+    for patient in base.glob("Patient*"):
+        m = re.fullmatch(r"Patient(\d+)", patient.name)
+        if m and patient.is_dir():
+            found += [(int(m.group(1)), image) for image in (patient / "Polyp").glob("*.jpg")]
+    found.sort(key=lambda x: (x[0], x[1].name))
+    records = [
+        ImageRecord(
+            dataset="far-polyp-seg",
+            image_id=str(k + 1),
+            image_path=image,
+            mask_path=image.parent.parent / "BinaryMask" / image.name,
+            group_id=patient,
+        )
+        for k, (patient, image) in enumerate(found)
+    ]
+    return _checked(records, root)
+
+
 LOADERS = {
     "cvc-clinicDB": load_clinicdb,
     "cvc-colonDB": load_colondb,
+    "far-polyp-seg": load_far,
 }
+GATED = frozenset({"far-polyp-seg"})  # not even loaded before its freeze
 
 
 def load_dataset(name: str, data_dir: Path = DATA_DIR) -> list[ImageRecord]:
@@ -70,6 +101,10 @@ def load_dataset(name: str, data_dir: Path = DATA_DIR) -> list[ImageRecord]:
         loader = LOADERS[name]
     except KeyError:
         raise ValueError(f"unknown dataset {name!r}; known: {sorted(LOADERS)}") from None
+    if name in GATED:
+        from foldlink import freeze
+
+        freeze.require(name)
     return loader(data_dir / name)
 
 
