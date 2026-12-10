@@ -199,8 +199,8 @@ image was used.
    (`data/archive/far_partial_provenance_bug/` on the GPU host), and the 12 runs were
    repeated from the same commit. Their provenance lists the ClinicDB scene file as an
    input that these splits do not use. The runner's message `FAILED (exit 0)` is a
-   reporting error in `scripts/run_robust.sh` (`$?` is read after the `if`); the
-   failures were real.
+   reporting error in `scripts/run_robust.sh` (`$(date)` on the same line reset `$?`
+   before it was read; fixed in a later commit); the failures were real.
 3. **Visit grouping.** The secondary reference of analysis A, patient × leading date of
    the file name, rests on reading that field as a Solar Hijri date. The dataset paper,
    read in full after the freeze, states that released file names are deterministic
