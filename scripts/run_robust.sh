@@ -26,7 +26,8 @@ for seed in 0 1 2; do
           --split "$split" --arch "$arch" --seed "$seed" --dataset "$dataset"; then
         echo "[run $n/$total] $(date -Is) done"
       else
-        echo "[run $n/$total] $(date -Is) FAILED (exit $?)"
+        status=$?  # read before $(date) below resets it
+        echo "[run $n/$total] $(date -Is) FAILED (exit $status)"
         failed=$((failed + 1))
       fi
     done

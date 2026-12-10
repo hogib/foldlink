@@ -333,7 +333,7 @@ def cmd_cv(split: str, smoke: bool, arch: str = "unet_r34", seed: int | None = N
                "iou": float(np.mean([r["iou"] for r in rows]))}  # fmt: skip
     _write_rows(tmp / "per_image.csv", rows)
     (tmp / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    scenes = [grouped[split][0]] if seed is not None and split in grouped else [SCENES_CSV]
+    scenes = [grouped[split][0]] if split in grouped else []  # only splits that read scenes
     provenance.write(tmp / "provenance.json", {"command": "cv", "split": split, "arch": arch,
                      "dataset": dataset,
                      "smoke": smoke, "recipe": recipe}, inputs=scenes)  # fmt: skip
