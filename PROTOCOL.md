@@ -180,3 +180,32 @@ FAR. After the freeze:
 The pipeline was run end to end once before the freeze on synthetic images in FAR's
 folder layout (a scratch copy of the repository), to catch integration errors; no FAR
 image was used.
+
+## Post-freeze notes, freeze 2 (added after the evaluation began; decisions above unchanged)
+
+1. **Separate checkout for B.** The FAR grid (B) ran on the GPU host from a separate
+   checkout at the `freeze-2` commit (`4946478`, clean tree), started automatically
+   after the ClinicDB robustness grid had finished, so that all ClinicDB runs share
+   one commit (`c28ae0b`) and the two grids never shared the GPU. It contained only
+   the FAR polyp frames and masks and the scenes of analysis A.
+2. **Provenance failure in 12 runs of B.** The `random` and `sequence` runs (both
+   architectures, seeds 0–2) trained to completion and then failed while writing their
+   provenance record: for splits without scenes, `segment cv` lists the ClinicDB scene
+   file (`data/scenes/pairwise_cvc-clinicDB_image/scenes.csv`) as an input, and that
+   file was not in the FAR checkout. The pre-freeze dry run did not catch this because
+   its scratch copy contained the file and smoke-tested only the `scene` split. The
+   code was not changed after the freeze: the file was copied into the FAR checkout,
+   the 12 incomplete run folders were archived unread
+   (`data/archive/far_partial_provenance_bug/` on the GPU host), and the 12 runs were
+   repeated from the same commit. Their provenance lists the ClinicDB scene file as an
+   input that these splits do not use. The runner's message `FAILED (exit 0)` is a
+   reporting error in `scripts/run_robust.sh` (`$?` is read after the `if`); the
+   failures were real.
+3. **Visit grouping.** The secondary reference of analysis A, patient × leading date of
+   the file name, rests on reading that field as a Solar Hijri date. The dataset paper,
+   read in full after the freeze, states that released file names are deterministic
+   identifiers, that timestamps were removed, and that acquisition ran from February to
+   December 2025, whereas most of these fields would fall earlier. The field is
+   therefore probably not an acquisition date. The analysis is reported as registered
+   and flagged as resting on an unverified reading; its results match those against
+   patients.
