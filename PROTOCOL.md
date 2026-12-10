@@ -209,3 +209,41 @@ image was used.
    therefore probably not an acquisition date. The analysis is reported as registered
    and flagged as resting on an unverified reading; its results match those against
    patients.
+
+# Post hoc analyses on ClinicDB (written 2026-12-10, after both freezes; `foldlink.posthoc`)
+
+Not registered. They answer a weakness of section 1 found on review and are reported as
+post hoc next to the registered results, which stay as they are.
+
+**Why.** The registered ClinicDB scenes are clustered inside each outer fold, and those
+folds are the folds of the sequence split: no scene can join sequences of two folds, and
+each clustering sees about 120 images of about 6 sequences. Without sequence ids the
+whole dataset has to be clustered at once.
+
+**What was known when this was written.** No post hoc segmentation run and no
+leave-two-folds-out model existed. A dry run of the whole-dataset clustering for the
+histogram similarity and HDBSCAN (no output written) had shown that the histogram scenes
+collapse at whole-dataset scale: 4 scenes at the frozen threshold 0.876, and 5 scenes
+(largest 394 of 612 images, pair precision 0.065) at 95 % pair recall.
+
+1. **Cross-fold pairs** (`posthoc pairs`): for each pair of outer folds, a classifier
+   with the frozen settings, trained on the within-fold pairs of the other three folds,
+   scores the pairs between the two; within-fold pairs keep their registered
+   out-of-fold probability.
+2. **Whole-dataset scenes** (`posthoc scenes`): average linkage over all 612 images for
+   foldlink and the histogram at the frozen thresholds, at the strictest cuts keeping
+   50, 65, 80, 90, 95 and 99 % of same-sequence pairs together and at the best ARI
+   (all chosen in sample, with every sequence id); HDBSCAN on DINOv2 with the frozen
+   `min_cluster_size`, and the same with noise frames moved to their nearest scene.
+   Scene sizes, fold sizes and the leakage each split leaves are written with them.
+3. **Segmentation** (`scripts/run_posthoc.sh`): the recipe and scoring of section 3,
+   unchanged. Single runs use `GroupKFold` and are compared with the registered
+   sequence-split runs of the same architecture and seed (bootstrap over sequences).
+   Repeated partitions draw five fold assignments per split (seeds 0–4), the sequence
+   split included; their intervals resample partitions and sequences.
+4. **Equivalence margin, fixed before any of these runs:** a split counts as free of
+   optimism only if its 95 % interval lies within ±0.03 Dice of the sequence split. An
+   interval that merely includes zero is reported as inconclusive.
+5. **Label budget** (`posthoc budget`): the cut is chosen as the strictest one keeping
+   95 % of the same-sequence pairs of k = 2, 3, 5, 10 labelled sequences together
+   (500 random draws each) and scored on the remaining sequences.
