@@ -565,8 +565,11 @@ def _per_image(path: Path, ids: list[str]) -> np.ndarray:
 
 
 def compare(base: Path, registered: Path, scene_info: dict, margin: float = MARGIN):
-    """Summary per architecture from the finished runs under ``base``; the sequence
-    split of the registered grid (``registered``) is the reference of the single runs."""
+    """Summary per architecture from the finished runs under ``base``. The reference of
+    the single runs is the sequence split with the registered fold assignment: its rerun
+    under ``base`` (same machine as the post hoc runs) where that exists for a seed, else
+    the run of the registered grid (``registered``). Where both exist, their difference
+    is reported as ``sequence_rerun_minus_registered``."""
     summary, inputs = {}, []
     for arch in seg.ARCHS:
         single: dict[str, dict[int, Path]] = {}
@@ -578,14 +581,27 @@ def compare(base: Path, registered: Path, scene_info: dict, margin: float = MARG
                 single.setdefault(m.group(1), {})[seed] = path
             else:
                 parts.setdefault(m.group(1), {}).setdefault(int(m.group(2)), {})[seed] = path
-        ref = {int(p.parent.parent.name.rsplit("_s", 1)[1]): p
+        old = {int(p.parent.parent.name.rsplit("_s", 1)[1]): p
                for p in sorted(registered.glob(f"{arch}_s*/cv_sequence/per_image.csv"))}  # fmt: skip
+        rerun = single.pop("sequence", {})
+        ref = old | rerun
         if not ref or not (single or parts):
             continue
         first = seg._read_per_image(next(iter(ref.values())))
         ids = sorted(first, key=int)
         seq = np.unique([int(first[i]["sequence_id"]) for i in ids], return_inverse=True)[1]
-        entry: dict = {"splits": {}, "partitions": {}}
+        entry: dict = {"splits": {}, "partitions": {},
+                       "reference": {str(s): "rerun" if s in rerun else "registered"
+                                     for s in sorted(ref)}}  # fmt: skip
+        both = sorted(set(old) & set(rerun))
+        if both:
+            inputs += [old[s] for s in both] + [rerun[s] for s in both]
+            d = (np.mean([_per_image(rerun[s], ids) for s in both], axis=0)
+                 - np.mean([_per_image(old[s], ids) for s in both], axis=0))  # fmt: skip
+            entry["sequence_rerun_minus_registered"] = {
+                "estimate": float(d.mean()), "seeds": both,
+                "ci95": seg.interval(seg.group_bootstrap({"d": d}, seq)["d"]),
+            }
         for groups, runs in sorted(single.items()):
             seeds = sorted(set(runs) & set(ref))
             if not seeds:
@@ -650,7 +666,11 @@ def cmd_compare() -> int:
                      inputs=inputs + ([metrics] if info else []))  # fmt: skip
     tmp.rename(target)
     for arch, entry in summary.items():
-        print(f"== {arch}", flush=True)
+        print(f"== {arch} (reference per seed: {entry['reference']})", flush=True)
+        if "sequence_rerun_minus_registered" in entry:
+            v = entry["sequence_rerun_minus_registered"]
+            print(f"  sequence rerun minus registered {v['estimate']:+.4f} "
+                  f"[{v['ci95'][0]:+.4f}, {v['ci95'][1]:+.4f}]", flush=True)
         for kind in ("splits", "partitions"):
             for groups, v in entry[kind].items():
                 if "optimism" not in v:

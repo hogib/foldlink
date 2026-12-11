@@ -5,6 +5,12 @@
 - leakage.pdf: optimism of each cross-validation split (mean Dice minus that of the
   reference split, averaged over seeds) on CVC-ClinicDB and, once its comparison
   exists, FAR-POLYP-SEG, from data/segmentation/robust*/compare/summary.json
+- sweep.pdf: optimism against the share of same-sequence pairs kept together, for the
+  scenes clustered over all of CVC-ClinicDB (post hoc), from
+  data/segmentation/posthoc/compare/summary.json
+- pairs.pdf: example image pairs: ClinicDB frames of one sequence on the two sides of the
+  random split, and the ColonDB images that the frozen classifier scored highest against
+  ClinicDB (data/scenes/frozen_cvc-colonDB/scenes.csv). It embeds dataset frames.
 - pr_curves.pdf (--pr-curves): precision-recall curves of the pairwise classifiers
   (not in the current paper)
 
@@ -109,12 +115,119 @@ def leakage_grid(out: Path = OUT / "leakage.pdf") -> None:
     plt.close(fig)
 
 
+def sweep(out: Path = OUT / "sweep.pdf") -> None:
+    """Optimism against pair recall for the whole-dataset scenes (post hoc), one panel
+    per architecture that has the recall sweep."""
+    summary = json.loads(Path("data/segmentation/posthoc/compare/summary.json").read_text())
+    archs = [a for a in ARCH if a in summary and "foldlink_r50" in summary[a]["splits"]]
+    fig, axes = plt.subplots(1, len(archs), figsize=(3.4 * len(archs) + 0.6, 3.1), sharey=True,
+                             constrained_layout=True, squeeze=False)  # fmt: skip
+    series = [("foldlink", "foldlink", SERIES["box"], "o"),
+              ("histogram", "Histogram", SERIES["image"], "s")]  # fmt: skip
+    for ax, arch in zip(axes[0], archs):
+        splits = summary[arch]["splits"]
+        ax.axhspan(-summary["margin"], summary["margin"], color=RULE, alpha=0.45, linewidth=0)
+        ax.axhline(0, color=INK_2, linewidth=0.8)
+        for prefix, name, colour, marker in series:
+            rows = sorted((v["pair_recall"], v["optimism"], v["ci95"])
+                          for k, v in splits.items() if k.startswith(prefix))  # fmt: skip
+            ax.plot([r[0] for r in rows], [r[1] for r in rows], color=colour, linewidth=1.2,
+                    marker=marker, markersize=4.5, label=name)  # fmt: skip
+            for r, _, (lo, hi) in rows:
+                ax.plot([r, r], [lo, hi], color=colour, linewidth=1.4, solid_capstyle="round")
+        for key in ("hdbscan_frozen", "hdbscan_attached"):
+            if key in splits:
+                v = splits[key]
+                ax.plot([v["pair_recall"]] * 2, v["ci95"], color=SERIES["all"], linewidth=1.4,
+                        solid_capstyle="round")  # fmt: skip
+                ax.plot(v["pair_recall"], v["optimism"], "D", markersize=4.5,
+                        color=SERIES["all"],
+                        label="HDBSCAN" if key == "hdbscan_frozen" else None)  # fmt: skip
+                if key == "hdbscan_attached":  # the legend names the other
+                    ax.annotate("attached", (v["pair_recall"], v["ci95"][1]), xytext=(0, 3),
+                                textcoords="offset points", ha="center", fontsize=7,
+                                color=INK_2)  # fmt: skip
+        ax.set_title(ARCH[arch][0], fontsize=8.5, color=INK)
+        ax.set(xlabel="Same-sequence pairs kept together", xlim=(0.4, 1.0))
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(axis="y", color=RULE, linewidth=0.5)
+        ax.set_axisbelow(True)
+    axes[0][0].text(0.405, summary["margin"] - 0.004, "equivalence margin", fontsize=7,
+                    color=INK_2, va="top")  # fmt: skip
+    axes[0][0].set_ylabel("Optimism in mean Dice (95% interval)")
+    axes[0][0].legend(loc="lower left", frameon=False, fontsize=7.5, handlelength=1.6)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out)
+    plt.close(fig)
+
+
+def pairs(out: Path = OUT / "pairs.pdf") -> None:
+    """Top: for two sequences, the test image of the registered random split and the
+    training image of its sequence that is most alike (histogram similarity). Bottom:
+    the ColonDB images with the highest frozen probability against ClinicDB, one per
+    ClinicDB image, each with that image."""
+    import csv
+
+    from PIL import Image
+
+    from foldlink.baselines import similarity
+    from foldlink.data import load_dataset
+    from foldlink.posthoc import image_folds
+
+    records = load_dataset("cvc-clinicDB")
+    by_id = {r.image_id: r for r in records}
+    seq = np.array([r.group_id for r in records])
+    fold = image_folds(records, "random")
+    S = similarity("histogram")
+    crossing = (seq[:, None] == seq[None]) & (fold[:, None] != fold[None])
+    best = np.where(crossing, S, -1)
+    top, used = [], set()
+    for i in np.argsort(best.max(axis=1))[::-1]:
+        if seq[i] not in used:
+            used.add(seq[i])
+            j = int(np.argmax(best[i]))
+            top.append((records[i].image_path, records[j].image_path,
+                        f"sequence {seq[i]}: frames {records[i].image_id} and "
+                        f"{records[j].image_id}"))  # fmt: skip
+        if len(top) == 2:
+            break
+    with open("data/scenes/frozen_cvc-colonDB/scenes.csv", newline="") as f:
+        ranked = sorted(csv.DictReader(f), key=lambda r: -float(r["max_p_reference"]))
+    rows = []
+    for r in ranked:  # highest first, one per ClinicDB image
+        if r["nearest_reference_id"] not in {x["nearest_reference_id"] for x in rows}:
+            rows.append(r)
+        if len(rows) == 2:
+            break
+    colon = Path("data/cvc-colonDB/CVC-ColonDB/images")
+    bottom = [(colon / f"{r['image_id']}.png", by_id[r["nearest_reference_id"]].image_path,
+               f"ColonDB {r['image_id']} and ClinicDB {r['nearest_reference_id']}: "
+               f"p = {float(r['max_p_reference']):.2f}") for r in rows]  # fmt: skip
+    fig, axes = plt.subplots(2, 4, figsize=(6.6, 3.1), constrained_layout=True)
+    for row, pairs_ in zip(axes, (top, bottom)):
+        for k, (a, b, title) in enumerate(pairs_):
+            for ax, path in zip(row[2 * k:2 * k + 2], (a, b)):
+                with Image.open(path) as im:
+                    ax.imshow(im.convert("RGB").resize((384, 288)))
+                ax.set_axis_off()
+            row[2 * k].set_title(title, fontsize=7, color=INK, loc="left")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", type=Path, default=OUT, help="output folder")
     ap.add_argument("--pr-curves", action="store_true", help="also draw pr_curves.pdf")
+    ap.add_argument("--pairs", action="store_true",
+                    help="also draw pairs.pdf (embeds dataset frames)")
     args = ap.parse_args()
     leakage_grid(args.out / "leakage.pdf")
+    if Path("data/segmentation/posthoc/compare/summary.json").is_file():
+        sweep(args.out / "sweep.pdf")
+    if args.pairs:
+        pairs(args.out / "pairs.pdf")
     if args.pr_curves:
         pr_curves(args.out / "pr_curves.pdf")
     print(f"figures written to {args.out}")

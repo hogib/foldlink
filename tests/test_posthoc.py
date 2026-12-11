@@ -190,6 +190,15 @@ def test_compare_reads_single_runs_and_partitions(tmp_path):
     assert parts["random"]["ci95"][0] < 0.11 < parts["random"]["ci95"][1]
     assert parts["sequence"]["dice_sd_over_partitions"] == pytest.approx(0)
     assert "deeplabv3p_r50" not in summary and len(inputs) == 12
+    assert summary["unet_r34"]["reference"] == {"0": "registered", "1": "registered"}
+    # a rerun of the sequence split on the machine of the post hoc runs becomes the reference
+    _run(base / "unet_r34_s0" / "cv_sequence", ids, seq, truth + 0.02)
+    summary, _ = compare(base, registered, {})
+    entry = summary["unet_r34"]
+    assert entry["reference"] == {"0": "rerun", "1": "registered"} and "sequence" not in entry["splits"]
+    assert entry["splits"]["histogram_r95"]["optimism"] == pytest.approx(0.0)  # 0.01 - 0.02 / 2
+    assert entry["sequence_rerun_minus_registered"]["estimate"] == pytest.approx(0.02)
+    assert entry["sequence_rerun_minus_registered"]["seeds"] == [0]
 
 
 def test_image_folds(tmp_path):
